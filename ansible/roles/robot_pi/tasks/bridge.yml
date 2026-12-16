@@ -9,6 +9,36 @@
   become: true
   when: robot_bridge_enabled and robot_bridge_mdns
 
+- name: Check the MQTT settings
+  ansible.builtin.assert:
+    that:
+      - robot_bridge_enabled
+      - robot_mqtt_host | length > 0
+    fail_msg: "robot_mqtt_enabled needs robot_bridge_enabled and robot_mqtt_host"
+  when: robot_mqtt_enabled
+
+- name: Bridge settings directory
+  ansible.builtin.file:
+    path: /etc/wall-e
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: robot_bridge_enabled
+
+- name: Bridge environment (MQTT telemetry, may hold the broker password)
+  ansible.builtin.template:
+    src: bridge.env.j2
+    dest: /etc/wall-e/bridge.env
+    owner: root
+    group: root
+    mode: "0600"
+  become: true
+  no_log: true
+  notify: Restart wall-e bridge
+  when: robot_bridge_enabled
+
 - name: Bridge systemd unit
   ansible.builtin.template:
     src: wall-e-bridge.service.j2

@@ -77,6 +77,8 @@ class Firmware:
         self.lines: list[str] = []
         self.opened: list[FakeSerial] = []
         self.fail_open = False
+        self.speed = (0, 0)
+        self._socks: list[socket.socket] = []
         self._threads: list[threading.Thread] = []
 
     def open(self) -> FakeSerial:
@@ -85,6 +87,7 @@ class Firmware:
         ours, theirs = socket.socketpair()
         ser = FakeSerial(ours)
         self.opened.append(ser)
+        self._socks.append(theirs)
         t = threading.Thread(target=self._serve, args=(theirs,), daemon=True)
         t.start()
         self._threads.append(t)
@@ -107,11 +110,31 @@ class Firmware:
                     if not line:  # like the firmware: an empty line gets no reply
                         continue
                     self.lines.append(line)
-                    reply = {"V": "VER tank_fw 0.4.0", "P": "PONG"}.get(line, "OK")
+                    reply = self._reply(line)
                     try:
                         sock.sendall(reply.encode() + b"\n")
                     except OSError:
                         return
+
+    def _reply(self, line: str) -> str:
+        parts = line.split()
+        if parts[0] == "M" and len(parts) == 3:
+            self.speed = (int(parts[1]), int(parts[2]))
+        elif parts[0] in ("S", "X"):
+            self.speed = (0, 0)
+        elif parts[0] == "Q":
+            left, right = self.speed
+            return f"ST {left} {right} {left} {right} 0"
+        elif parts[0] == "B":
+            return "BAT 13200 13190"
+        return {"V": "VER tank_fw 0.4.0", "P": "PONG"}.get(line, "OK")
+
+    def emit(self, line: str) -> None:
+        """Send an unsolicited line (EV ...) on the most recently opened port."""
+        self._socks[-1].sendall(line.encode() + b"\n")
+
+    def count(self, line: str) -> int:
+        return self.lines.count(line)
 
     def wait_for(self, line: str, timeout: float = 2.0) -> bool:
         end = time.monotonic() + timeout

@@ -5,6 +5,8 @@ After=network.target
 
 [Service]
 User={{ robot_user }}
+# MQTT telemetry settings (ROBOT_MQTT_*), written by the role; "-" = optional
+EnvironmentFile=-/etc/wall-e/bridge.env
 ExecStart={{ robot_venv }}/bin/robot-tank-bridge --serial /dev/{{ robot_tank_symlink }} --baud {{ robot_tank_baud }} --host {{ robot_bridge_host }} --port {{ robot_bridge_port }}
 Restart=always
 RestartSec=2

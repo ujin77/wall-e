@@ -42,3 +42,21 @@ robot_bridge_port: 5555
 # Needs avahi-daemon (installed when true). %h = the Pi's hostname.
 robot_bridge_mdns: true
 robot_bridge_mdns_name: "wall-e (%h)"
+
+# MQTT telemetry from the bridge: status (Q) and battery (B) once per robot_mqtt_interval seconds
+# as JSON on <robot_mqtt_topic>/telemetry, firmware events on .../event, online/offline on .../status.
+# Needs robot_bridge_enabled. The bridge then keeps /dev/<robot_tank_symlink> open all the time:
+# on the Pi use `robot-tank --port localhost:<robot_bridge_port>`.
+# Settings go to /etc/wall-e/bridge.env (root, 0600); keep the password in ansible-vault.
+robot_mqtt_enabled: false
+robot_mqtt_host: ""
+robot_mqtt_port: 0               # 0 = 1883, or 8883 with TLS
+robot_mqtt_username: ""
+robot_mqtt_password: ""
+robot_mqtt_topic: wall-e
+robot_mqtt_client_id: ""         # "" = wall-e-bridge-<hostname>
+robot_mqtt_interval: 1.0
+robot_mqtt_tls: false
+robot_mqtt_ca: ""                # CA bundle path on the Pi, "" = system CAs
+robot_mqtt_qos: 0
+robot_mqtt_retain: false
