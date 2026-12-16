@@ -5,7 +5,7 @@ inject a command line (Bridge.inject) and gets the reply in a callback. See brid
 replies are routed back to the right owner while a remote client is connected.
 
 Topics (prefix = --mqtt-topic, default "wall-e"):
-  <prefix>/telemetry  JSON, once per interval (see Telemetry._publish for the fields)
+  <prefix>/telemetry  JSON, once per interval: controller (Telemetry._publish) + pi_* (pistats.py)
   <prefix>/telemetry/<field>  the same fields one per topic: 13200, true / false, null
   <prefix>/event      raw async lines from the firmware: "EV BOOT tank_fw 0.4.0", "EV FAILSAFE", ...
   <prefix>/status     "online" / "offline", retained; "offline" is also the last will
@@ -52,6 +52,8 @@ class BridgeView(Protocol):
     def client_last_line(self) -> float: ...
     @property
     def client_last_move(self) -> float: ...
+    @property
+    def serial_open(self) -> bool: ...
     def inject(self, cmd: str, on_reply: ReplyCallback) -> bool: ...
 
 
@@ -88,8 +90,10 @@ class Telemetry:
         interval: float = DEFAULT_INTERVAL,
         idle_after: float = DEFAULT_IDLE_AFTER,
         idle_factor: float = DEFAULT_IDLE_FACTOR,
+        host_stats: Callable[[], dict] | None = None,
     ):
         self.sink = sink
+        self.host_stats = host_stats  # extra fields per message (PiStats.read)
         self.interval = interval
         self.idle_after = idle_after
         self.idle_factor = max(1.0, idle_factor)
@@ -128,19 +132,23 @@ class Telemetry:
         # keep the grid (no drift), but after a stall or a wake-up restart it instead of catching up
         on_grid = not woken and now - self._next < step
         self._next = (self._next if on_grid else now) + step
+        self._bridge = bridge
+        if not bridge.serial_open:
+            self._publish(None, None)  # Pi stats still go out, controller fields are null
+            return
         if not self._may_poll(bridge, now):
             if not self._skipped:
-                log.info("client silent while the tank may move: telemetry paused")
+                log.info("client silent while the tank may move: controller polls paused")
                 self._skipped = True
+            self._publish(None, None)
             return
         if self._skipped:
-            log.info("telemetry resumed")
+            log.info("controller polls resumed")
             self._skipped = False
         self._sent_at = now
-        self._bridge = bridge
         self._busy = True  # before inject(): the reply callback may run inside it
         if not bridge.inject("Q", self._on_status):
-            self._busy = False
+            self._publish(None, None)
 
     def _may_poll(self, bridge: BridgeView, now: float) -> bool:
         if not bridge.client_connected:
@@ -154,7 +162,7 @@ class Telemetry:
         st = _ints(reply, "ST", 5)
         if st is None:
             log.warning("no valid status from the controller: %r", reply)
-            self._busy = False
+            self._publish(None, None)
             return
         self._status = st
         at_rest = st[:4] == [0, 0, 0, 0]
@@ -162,27 +170,32 @@ class Telemetry:
         if not at_rest:
             self._moving_at = self._sent_at
         if not self._bridge.inject("B", self._on_battery):
-            self._publish(None)
+            self._publish(st, None)
 
     def _on_battery(self, reply: str | None) -> None:
         # ERR NODATA (no divider / no sample yet) or a timeout -> battery fields are null
-        self._publish(_ints(reply, "BAT", 2))
+        self._publish(self._status, _ints(reply, "BAT", 2))
 
-    def _publish(self, bat: list[int] | None) -> None:
+    def _publish(self, st: list[int] | None, bat: list[int] | None) -> None:
+        """One message: controller fields (null when it was not polled) + Pi stats."""
         self._busy = False
-        st = self._status
-        assert st is not None
         data = {
             "ts": round(time.time(), 3),
-            "target_left": st[0],
-            "target_right": st[1],
-            "current_left": st[2],
-            "current_right": st[3],
-            "failsafe": bool(st[4]),
+            "mcu_online": st is not None,
+            "target_left": st[0] if st else None,
+            "target_right": st[1] if st else None,
+            "current_left": st[2] if st else None,
+            "current_right": st[3] if st else None,
+            "failsafe": bool(st[4]) if st else None,
             "battery_mv": bat[0] if bat else None,
             "battery_block_mv": bat[1] if bat else None,
             "client_connected": self._bridge.client_connected,
         }
+        if self.host_stats is not None:
+            try:
+                data.update(self.host_stats())
+            except Exception as e:  # never let a stats bug stop the controller telemetry
+                log.warning("Pi stats failed: %s", e)
         try:
             self.sink.telemetry(data)
         except Exception as e:  # a broken sink must never stop the bridge

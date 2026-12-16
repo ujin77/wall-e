@@ -145,6 +145,7 @@ class FakeBridgeView:
     client_connected = False
     client_last_line = 0.0
     client_last_move = 0.0
+    serial_open = True
 
     def __init__(self):
         self.sent: list[str] = []
@@ -233,3 +234,30 @@ def test_moving_status_keeps_fast_interval():
     for i in range(100):
         tel.tick(view, 100.0 + i * 0.1)
     assert len(sink.messages) == 10  # still once a second after idle_after
+
+
+def test_pi_stats_go_out_without_the_controller():
+    sink = ListSink()
+    tel = Telemetry(sink, interval=1.0, host_stats=lambda: {"pi_cpu_temp": 47.5})
+    view = FakeBridgeView()
+    view.serial_open = False
+    tel.tick(view, 100.0)
+    msg = sink.messages[-1]
+    assert msg["mcu_online"] is False and msg["target_left"] is None
+    assert msg["pi_cpu_temp"] == 47.5
+    view.serial_open = True
+    tel.tick(view, 101.0)
+    msg = sink.messages[-1]
+    assert msg["mcu_online"] is True and msg["target_left"] == 0
+    assert msg["pi_cpu_temp"] == 47.5
+
+
+def test_broken_pi_stats_do_not_stop_telemetry():
+    sink = ListSink()
+
+    def boom() -> dict:
+        raise RuntimeError("sysfs exploded")
+
+    tel = Telemetry(sink, interval=1.0, host_stats=boom)
+    tel.tick(FakeBridgeView(), 100.0)
+    assert sink.messages[-1]["mcu_online"] is True
