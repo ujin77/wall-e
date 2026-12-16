@@ -64,7 +64,8 @@ ansible-playbook site.yml
 
 Після цього контролер доступний як `/dev/ttyTank`, а CLI — у `~/.venvs/robotank/bin/robot-tank`.
 Роль також ставить і запускає міст `wall-e-bridge` (TCP 5555) з mDNS-оголошенням для GUI;
-вимкнути — `robot_bridge_enabled: false`. Плейбук можна запускати й на самій Pi (`connection: local`).
+вимкнути — `robot_bridge_enabled: false`. Міст може публікувати телеметрію (статус і батарея, раз на секунду)
+на MQTT-брокер: `robot_mqtt_enabled: true` + `robot_mqtt_host`, див. [`docs/network.md`](docs/network.md#mqtt-телеметрія). Плейбук можна запускати й на самій Pi (`connection: local`).
 
 Зв'язок з контролером — змінна `robot_uart`:
 

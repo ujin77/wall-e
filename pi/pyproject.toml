@@ -5,13 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "robot-pi"
 version = "0.1.0"
-description = "wall_e host side: serial client, CLI, TCP bridge and desktop GUI for tank_fw"
+description = "wall_e host side: serial client, CLI, TCP bridge (+ MQTT telemetry) and desktop GUI for tank_fw"
 requires-python = ">=3.11"
 dependencies = ["pyserial>=3.5"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.5"]
 gui = ["PySide6-Essentials>=6.6", "zeroconf>=0.131"]
+mqtt = ["paho-mqtt>=2.0"]
 
 [project.scripts]
 robot-tank = "robot_pi.cli:main"

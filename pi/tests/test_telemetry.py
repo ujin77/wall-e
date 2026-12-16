@@ -1,0 +1,174 @@
+"""Bridge telemetry: Q/B polling shared with a remote client, failsafe guard, MQTT sink."""
+
+import socket
+import threading
+import time
+
+import pytest
+from test_bridge import Firmware, _readline
+
+from robot_pi.bridge import Bridge
+from robot_pi.tank import Tank
+from robot_pi.telemetry import Telemetry
+
+
+class ListSink:
+    def __init__(self):
+        self.messages: list[dict] = []
+        self.events: list[str] = []
+
+    def telemetry(self, data: dict) -> None:
+        self.messages.append(data)
+
+    def event(self, line: str) -> None:
+        self.events.append(line)
+
+
+def _wait(cond, timeout: float = 3.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+@pytest.fixture
+def tbridge():
+    fw = Firmware()
+    sink = ListSink()
+    br = Bridge(fw.open, host="127.0.0.1", port=0, telemetry=Telemetry(sink, interval=0.1))
+    t = threading.Thread(target=br.serve_forever, kwargs={"poll": 0.02}, daemon=True)
+    t.start()
+    yield br, fw, sink
+    br.shutdown()
+    t.join(2)
+
+
+def _client(br: Bridge) -> socket.socket:
+    return socket.create_connection(br.address, timeout=2)
+
+
+def test_publishes_without_client(tbridge):
+    br, fw, sink = tbridge
+    assert _wait(lambda: len(sink.messages) >= 3)
+    msg = sink.messages[-1]
+    assert msg["battery_mv"] == 13200 and msg["battery_block_mv"] == 13190
+    assert msg["target_left"] == 0 and msg["failsafe"] is False
+    assert msg["client_connected"] is False
+    assert len(fw.opened) == 1 and not fw.opened[0].closed  # held open, not per poll
+
+
+def test_client_gets_only_its_own_replies(tbridge):
+    br, fw, sink = tbridge
+    with _client(br) as c:
+        for _ in range(30):  # active client: telemetry keeps running in between
+            c.sendall(b"P\n")
+            assert _readline(c) == b"PONG\n"
+            c.sendall(b"V\nC\n")
+            assert _readline(c) == b"VER tank_fw 0.4.0\n"
+            assert _readline(c) == b"OK\n"
+            time.sleep(0.01)
+        assert _wait(lambda: any(m["client_connected"] for m in sink.messages))
+    assert fw.count("Q") >= 3
+
+
+def test_half_sent_line_is_not_split_by_polls(tbridge):
+    br, fw, sink = tbridge
+    with _client(br) as c:
+        c.sendall(b"M 10")
+        time.sleep(0.35)  # several poll intervals pass mid-line
+        c.sendall(b"0 100\n")
+        assert _readline(c) == b"OK\n"
+        assert fw.wait_for("M 100 100")
+
+
+def test_silent_client_while_moving_gets_no_polls(tbridge):
+    br, fw, sink = tbridge
+    c = _client(br)
+    c.sendall(b"M 300 300\n")
+    assert _readline(c) == b"OK\n"
+    assert _wait(lambda: sink.messages and sink.messages[-1]["target_left"] == 300)
+    time.sleep(0.6)  # the client went quiet: polls must stop so the firmware failsafe can fire
+    before = fw.count("Q")
+    time.sleep(0.5)
+    assert fw.count("Q") == before
+    c.close()  # client gone: the bridge stops the tank and polling resumes
+    assert fw.wait_for("S")
+    assert _wait(lambda: fw.count("Q") > before + 2)
+    assert sink.messages[-1]["target_left"] == 0
+    assert not fw.opened[0].closed
+
+
+def test_silent_client_at_rest_still_polled(tbridge):
+    br, fw, sink = tbridge
+    with _client(br):
+        time.sleep(0.7)
+        before = len(sink.messages)
+        assert _wait(lambda: len(sink.messages) > before + 2)
+
+
+def test_events_go_to_client_and_sink(tbridge):
+    br, fw, sink = tbridge
+    with _client(br) as c:
+        assert _wait(lambda: fw.count("Q") > 0)
+        fw.emit("EV FAILSAFE")
+        assert _readline(c) == b"EV FAILSAFE\n"
+    assert _wait(lambda: "EV FAILSAFE" in sink.events)
+
+
+def test_stop_reply_does_not_reach_next_client(tbridge):
+    br, fw, sink = tbridge
+    first = _client(br)
+    first.sendall(b"M 200 200\n")
+    assert _readline(first) == b"OK\n"
+    with _client(br) as second:  # takeover: S goes out, its OK is the bridge's
+        assert fw.wait_for("S")
+        second.sendall(b"P\n")
+        assert _readline(second) == b"PONG\n"
+    first.close()
+
+
+def test_tank_client_through_held_port(tbridge):
+    br, fw, sink = tbridge
+    host, port = br.address
+    with Tank.open(f"tcp://{host}:{port}", reply_timeout=1.0) as tank:
+        for _ in range(20):
+            assert tank.status().target_left == 0
+            assert tank.battery().mv == 13200
+            time.sleep(0.01)
+    assert _wait(lambda: len(sink.messages) >= 2)
+
+
+class FakeBridgeView:
+    client_connected = False
+    client_last_line = 0.0
+
+    def __init__(self):
+        self.sent: list[str] = []
+
+    def inject(self, cmd, on_reply):
+        self.sent.append(cmd)
+        on_reply({"Q": "ST 0 0 0 0 0", "B": "ERR NODATA"}[cmd])
+        return True
+
+
+def test_interval_grid_and_null_battery():
+    sink = ListSink()
+    tel = Telemetry(sink, interval=1.0)
+    view = FakeBridgeView()
+    for now in (100.0, 100.5, 100.99, 101.0, 101.2, 102.05, 110.0, 110.5, 111.0):
+        tel.tick(view, now)
+    # 100, 101, 102.05 (on the grid), then 110 after a stall restarts it, 111
+    assert view.sent.count("Q") == 5
+    assert sink.messages[0]["battery_mv"] is None  # ERR NODATA
+
+
+def test_mqtt_sink_settings():
+    pytest.importorskip("paho.mqtt.client")
+    from robot_pi.telemetry import MqttSink
+
+    assert MqttSink("broker", topic="robot/").port == 1883
+    sink = MqttSink("broker", tls=True, username="u", password="p")
+    assert (sink.port, sink.topic) == (8883, "wall-e")
+    assert MqttSink("broker", 1884).port == 1884

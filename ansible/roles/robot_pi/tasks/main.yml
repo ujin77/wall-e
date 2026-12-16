@@ -47,7 +47,7 @@
 
 - name: Install robot_pi into a venv
   ansible.builtin.pip:
-    name: "{{ robot_repo_dest }}/pi"
+    name: "{{ robot_repo_dest }}/pi{{ '[mqtt]' if robot_mqtt_enabled else '' }}"
     virtualenv: "{{ robot_venv }}"
     virtualenv_command: python3 -m venv
   become: true
