@@ -35,6 +35,8 @@ from typing import Protocol
 
 from .tank import DEFAULT_BAUD, DEFAULT_TCP_PORT, MAX_LINE
 from .telemetry import (
+    DEFAULT_IDLE_AFTER,
+    DEFAULT_IDLE_FACTOR,
     DEFAULT_INTERVAL,
     DEFAULT_TOPIC,
     MqttSink,
@@ -107,7 +109,9 @@ class Bridge:
         # the client's current line as the firmware sees it (\r dropped, overflow -> ERR LEN)
         self._line_len = 0
         self._line_overflow = False
+        self._line_first = 0  # first byte of the client's current line (command letter)
         self._client_last = 0.0
+        self._client_last_move = 0.0
 
     @property
     def address(self) -> tuple[str, int]:
@@ -121,6 +125,11 @@ class Bridge:
     def client_last_line(self) -> float:
         """monotonic() of the client's last complete line (or of its connection)."""
         return self._client_last
+
+    @property
+    def client_last_move(self) -> float:
+        """monotonic() of the client's last M (drive) line."""
+        return self._client_last_move
 
     def shutdown(self) -> None:
         """Ask serve_forever() to return (safe from a signal handler or another thread)."""
@@ -269,8 +278,12 @@ class Bridge:
                 if self._line_overflow or self._line_len:  # ERR LEN or a normal reply
                     self._pending.append((_CLIENT, now, None))
                     self._client_last = now
+                    if self._line_first == 0x4D:  # M
+                        self._client_last_move = now
                 self._line_len, self._line_overflow = 0, False
             elif self._line_len < MAX_LINE:
+                if not self._line_len:
+                    self._line_first = c
                 self._line_len += 1
             else:
                 self._line_overflow = True
@@ -437,6 +450,18 @@ def main(argv: list[str] | None = None) -> int:
         help=f"seconds between telemetry messages (default {DEFAULT_INTERVAL:g})",
     )
     m.add_argument(
+        "--mqtt-idle-after",
+        type=float,
+        default=float(env("ROBOT_MQTT_IDLE_AFTER", str(DEFAULT_IDLE_AFTER))),
+        help=f"tank at rest this many seconds -> slower telemetry (default {DEFAULT_IDLE_AFTER:g})",
+    )
+    m.add_argument(
+        "--mqtt-idle-factor",
+        type=float,
+        default=float(env("ROBOT_MQTT_IDLE_FACTOR", str(DEFAULT_IDLE_FACTOR))),
+        help=f"interval multiplier while idle, 1 = off (default {DEFAULT_IDLE_FACTOR})",
+    )
+    m.add_argument(
         "--mqtt-tls", action="store_true", default=_env_flag("ROBOT_MQTT_TLS"), help="use TLS"
     )
     m.add_argument("--mqtt-ca", default=env("ROBOT_MQTT_CA"), help="CA bundle for TLS")
@@ -482,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
         except (RuntimeError, OSError) as e:
             log.error("MQTT: %s", e)
             return 1
-        telemetry = Telemetry(sink, args.mqtt_interval)
+        telemetry = Telemetry(sink, args.mqtt_interval, args.mqtt_idle_after, args.mqtt_idle_factor)
 
     try:
         bridge = Bridge(serial_opener(args.serial, args.baud), args.host, args.port, telemetry)
