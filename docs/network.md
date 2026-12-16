@@ -62,6 +62,7 @@ avahi-browse -rt _wall-e._tcp         # пакет avahi-utils
 | Топік | Що там |
 |---|---|
 | `<topic>/telemetry` | JSON раз на інтервал, див. нижче |
+| `<topic>/telemetry/<поле>` | те саме, кожне поле окремим топіком: `wall-e/telemetry/battery_mv` → `13200`, `…/failsafe` → `false`, без заміру батареї — `null` |
 | `<topic>/event` | асинхронні рядки прошивки як є: `EV BOOT tank_fw 0.4.0`, `EV FAILSAFE`, `EV NOFRAM` |
 | `<topic>/status` | `online` / `offline`, retained; `offline` — також last will (Pi зникла з мережі) |
 

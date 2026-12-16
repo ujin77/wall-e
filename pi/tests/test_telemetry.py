@@ -172,3 +172,31 @@ def test_mqtt_sink_settings():
     sink = MqttSink("broker", tls=True, username="u", password="p")
     assert (sink.port, sink.topic) == (8883, "wall-e")
     assert MqttSink("broker", 1884).port == 1884
+
+
+def test_mqtt_sink_publishes_each_field():
+    pytest.importorskip("paho.mqtt.client")
+    from robot_pi.telemetry import MqttSink
+
+    sent: list[tuple[str, str, bool]] = []
+
+    class FakeClient:
+        def publish(self, topic, payload, qos=0, retain=False):
+            sent.append((topic, payload, retain))
+
+    sink = MqttSink("broker", topic="robot", retain=True)
+    sink._c = FakeClient()
+    sink.telemetry({"battery_mv": 13200, "failsafe": False, "battery_block_mv": None})
+    assert sent == []  # not connected yet: nothing is queued
+    sink.connected = True
+    sink.telemetry({"battery_mv": 13200, "failsafe": False, "battery_block_mv": None})
+    assert sent == [
+        (
+            "robot/telemetry",
+            '{"battery_mv":13200,"failsafe":false,"battery_block_mv":null}',
+            True,
+        ),
+        ("robot/telemetry/battery_mv", "13200", True),
+        ("robot/telemetry/failsafe", "false", True),
+        ("robot/telemetry/battery_block_mv", "null", True),
+    ]

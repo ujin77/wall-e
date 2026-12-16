@@ -6,6 +6,7 @@ replies are routed back to the right owner while a remote client is connected.
 
 Topics (prefix = --mqtt-topic, default "wall-e"):
   <prefix>/telemetry  JSON, once per interval (see Telemetry._publish for the fields)
+  <prefix>/telemetry/<field>  the same fields one per topic: 13200, true / false, null
   <prefix>/event      raw async lines from the firmware: "EV BOOT tank_fw 0.4.0", "EV FAILSAFE", ...
   <prefix>/status     "online" / "offline", retained; "offline" is also the last will
 """
@@ -234,8 +235,13 @@ class MqttSink:
     def telemetry(self, data: dict) -> None:
         if not self.connected:  # paho would queue it until the reconnect: stale by then
             return
+        base = f"{self.topic}/telemetry"
         payload = json.dumps(data, separators=(",", ":"))
-        self._c.publish(f"{self.topic}/telemetry", payload, qos=self.qos, retain=self.retain)
+        self._c.publish(base, payload, qos=self.qos, retain=self.retain)
+        # each field on its own topic too, for consumers that want one value per topic;
+        # values in JSON form: 13200, true / false, null (no battery reading)
+        for key, value in data.items():
+            self._c.publish(f"{base}/{key}", json.dumps(value), qos=self.qos, retain=self.retain)
 
     def event(self, line: str) -> None:
         if not self.connected:
