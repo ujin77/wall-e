@@ -33,6 +33,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Protocol
 
+from .pistats import PiStats
 from .tank import DEFAULT_BAUD, DEFAULT_TCP_PORT, MAX_LINE
 from .telemetry import (
     DEFAULT_IDLE_AFTER,
@@ -131,6 +132,10 @@ class Bridge:
         """monotonic() of the client's last M (drive) line."""
         return self._client_last_move
 
+    @property
+    def serial_open(self) -> bool:
+        return self._ser is not None
+
     def shutdown(self) -> None:
         """Ask serve_forever() to return (safe from a signal handler or another thread)."""
         self._quit = True
@@ -166,7 +171,7 @@ class Bridge:
         self._expire(now)
         if self._hold and self._ser is None and now >= self._ser_retry:
             self._try_open_serial(now)
-        if self._telemetry is not None and self._ser is not None:
+        if self._telemetry is not None:  # also without the UART: Pi stats still go out
             self._telemetry.tick(self, now)
 
     # -- serial port -----------------------------------------------------------
@@ -462,6 +467,17 @@ def main(argv: list[str] | None = None) -> int:
         help=f"interval multiplier while idle, 1 = off (default {DEFAULT_IDLE_FACTOR})",
     )
     m.add_argument(
+        "--mqtt-no-pi-stats",
+        action="store_true",
+        default=_env_flag("ROBOT_MQTT_NO_PI_STATS"),
+        help="leave out the Pi's own health (pi_* fields: temperature, CPU, memory, Wi-Fi, ...)",
+    )
+    m.add_argument(
+        "--mqtt-wifi-iface",
+        default=env("ROBOT_MQTT_WIFI_IFACE", "wlan0"),
+        help="interface for pi_wifi_rssi (default wlan0)",
+    )
+    m.add_argument(
         "--mqtt-tls", action="store_true", default=_env_flag("ROBOT_MQTT_TLS"), help="use TLS"
     )
     m.add_argument("--mqtt-ca", default=env("ROBOT_MQTT_CA"), help="CA bundle for TLS")
@@ -507,7 +523,14 @@ def main(argv: list[str] | None = None) -> int:
         except (RuntimeError, OSError) as e:
             log.error("MQTT: %s", e)
             return 1
-        telemetry = Telemetry(sink, args.mqtt_interval, args.mqtt_idle_after, args.mqtt_idle_factor)
+        stats = None if args.mqtt_no_pi_stats else PiStats(wifi_iface=args.mqtt_wifi_iface)
+        telemetry = Telemetry(
+            sink,
+            args.mqtt_interval,
+            args.mqtt_idle_after,
+            args.mqtt_idle_factor,
+            host_stats=stats.read if stats else None,
+        )
 
     try:
         bridge = Bridge(serial_opener(args.serial, args.baud), args.host, args.port, telemetry)

@@ -60,6 +60,10 @@ robot_mqtt_interval: 1.0
 # until it moves again (1 = always the same interval)
 robot_mqtt_idle_after: 10
 robot_mqtt_idle_factor: 10
+# Add the Pi's own health to every message (pi_cpu_temp, pi_cpu_percent, pi_mem_used_percent,
+# pi_disk_used_percent, pi_throttled / pi_undervoltage, pi_wifi_rssi, pi_uptime, ...)
+robot_mqtt_pi_stats: true
+robot_mqtt_wifi_iface: wlan0
 robot_mqtt_tls: false
 robot_mqtt_ca: ""                # CA bundle path on the Pi, "" = system CAs
 robot_mqtt_qos: 0
