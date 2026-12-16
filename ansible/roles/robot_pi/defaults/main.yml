@@ -56,6 +56,10 @@ robot_mqtt_password: ""
 robot_mqtt_topic: wall-e
 robot_mqtt_client_id: ""         # "" = wall-e-bridge-<hostname>
 robot_mqtt_interval: 1.0
+# Tank at rest (all speeds 0) for robot_mqtt_idle_after seconds -> interval * robot_mqtt_idle_factor
+# until it moves again (1 = always the same interval)
+robot_mqtt_idle_after: 10
+robot_mqtt_idle_factor: 10
 robot_mqtt_tls: false
 robot_mqtt_ca: ""                # CA bundle path on the Pi, "" = system CAs
 robot_mqtt_qos: 0

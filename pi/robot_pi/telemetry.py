@@ -23,6 +23,8 @@ from typing import Protocol
 log = logging.getLogger("robot_pi.telemetry")
 
 DEFAULT_INTERVAL = 1.0
+DEFAULT_IDLE_AFTER = 10.0  # tank at rest this long -> slow telemetry down
+DEFAULT_IDLE_FACTOR = 10  # ... to interval * this (1 = never slow down)
 DEFAULT_MQTT_PORT = 1883
 DEFAULT_MQTT_TLS_PORT = 8883
 DEFAULT_TOPIC = "wall-e"
@@ -48,6 +50,8 @@ class BridgeView(Protocol):
     def client_connected(self) -> bool: ...
     @property
     def client_last_line(self) -> float: ...
+    @property
+    def client_last_move(self) -> float: ...
     def inject(self, cmd: str, on_reply: ReplyCallback) -> bool: ...
 
 
@@ -72,11 +76,25 @@ class Telemetry:
     * the last status showed the tank at rest and the client has sent nothing since.
     A client that goes silent while the tank moves gets no polls, so the failsafe fires as before;
     telemetry pauses until the tank is seen at rest again or the client is gone.
+
+    Idle: once every status for idle_after seconds showed the tank at rest (all speeds 0), the
+    interval grows idle_factor times. The first move seen in a status, or an M line from the
+    client, brings back the normal interval at once (the M case polls right away).
     """
 
-    def __init__(self, sink: Sink, interval: float = DEFAULT_INTERVAL):
+    def __init__(
+        self,
+        sink: Sink,
+        interval: float = DEFAULT_INTERVAL,
+        idle_after: float = DEFAULT_IDLE_AFTER,
+        idle_factor: float = DEFAULT_IDLE_FACTOR,
+    ):
         self.sink = sink
         self.interval = interval
+        self.idle_after = idle_after
+        self.idle_factor = max(1.0, idle_factor)
+        self._moving_at: float | None = None  # last poll that saw the tank moving (or start)
+        self._idle = False
         self._next = 0.0
         self._busy = False
         self._sent_at = 0.0
@@ -84,12 +102,32 @@ class Telemetry:
         self._rest_at: float | None = None  # when the last at-rest status was requested
         self._skipped = False
 
+    def current_interval(self, now: float) -> float:
+        if self._moving_at is None:
+            self._moving_at = now  # start in the fast mode
+        idle = now - self._moving_at >= self.idle_after and self.idle_factor > 1
+        if idle != self._idle:
+            self._idle = idle
+            log.info(
+                "tank idle: telemetry every %g s" if idle else "tank moving: telemetry every %g s",
+                self.interval * self.idle_factor if idle else self.interval,
+            )
+        return self.interval * self.idle_factor if idle else self.interval
+
     def tick(self, bridge: BridgeView, now: float) -> None:
-        if self._busy or now < self._next:
+        if self._busy:
             return
-        # keep the 1 s grid (no drift), but after a stall restart it instead of catching up
-        on_grid = now - self._next < self.interval
-        self._next = (self._next if on_grid else now) + self.interval
+        # a client started driving while we were idle: poll now instead of waiting out the long
+        # interval (only when idle: while driving, M comes every 150 ms and the grid holds)
+        woken = self._idle and bridge.client_last_move > self._sent_at
+        if woken:
+            self._moving_at = now
+        if now < self._next and not woken:
+            return
+        step = self.current_interval(now)
+        # keep the grid (no drift), but after a stall or a wake-up restart it instead of catching up
+        on_grid = not woken and now - self._next < step
+        self._next = (self._next if on_grid else now) + step
         if not self._may_poll(bridge, now):
             if not self._skipped:
                 log.info("client silent while the tank may move: telemetry paused")
@@ -119,7 +157,10 @@ class Telemetry:
             self._busy = False
             return
         self._status = st
-        self._rest_at = self._sent_at if st[:4] == [0, 0, 0, 0] else None
+        at_rest = st[:4] == [0, 0, 0, 0]
+        self._rest_at = self._sent_at if at_rest else None
+        if not at_rest:
+            self._moving_at = self._sent_at
         if not self._bridge.inject("B", self._on_battery):
             self._publish(None)
 

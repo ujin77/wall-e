@@ -73,6 +73,8 @@ avahi-browse -rt _wall-e._tcp         # пакет avahi-utils
 
 `target_*`/`current_*`/`failsafe` — з `ST`, `battery_*` — з `BAT` (`null`, якщо `B` відповів `ERR NODATA`),
 `client_connected` — чи керує зараз хтось через міст, `ts` — Unix-час на Pi.
+Коли танк стоїть (усі швидкості 0) понад 10 с, телеметрія йде в 10 разів рідше (раз на 10 с).
+Щойно в статусі видно рух або клієнт надіслав `M`, міст одразу опитує й повертається до інтервалу 1 с.
 Поки брокер недоступний, повідомлення не накопичуються (застаріла телеметрія не потрібна), а paho перепідключається сам.
 
 Ansible (`group_vars`/`host_vars`, пароль — в ansible-vault):
@@ -86,12 +88,13 @@ Ansible (`group_vars`/`host_vars`, пароль — в ansible-vault):
 | `robot_mqtt_topic` | `wall-e` | префікс топіків |
 | `robot_mqtt_client_id` | `""` | `""` = `wall-e-bridge-<hostname>` |
 | `robot_mqtt_interval` | `1.0` | секунд між повідомленнями (≥ 0.2) |
+| `robot_mqtt_idle_after`, `robot_mqtt_idle_factor` | `10`, `10` | якщо танк стоїть стільки секунд, інтервал множиться на цей коефіцієнт (`1` — вимкнути) |
 | `robot_mqtt_tls`, `robot_mqtt_ca` | `false`, `""` | TLS і свій CA (`""` = системні) |
 | `robot_mqtt_qos`, `robot_mqtt_retain` | `0`, `false` | QoS телеметрії й подій; retain останньої телеметрії |
 
 Роль пише їх у `/etc/wall-e/bridge.env` (root, `0600`), сервіс читає його через `EnvironmentFile`.
 Вручну: ті самі змінні `ROBOT_MQTT_*` в оточенні або ключі `--mqtt-host`, `--mqtt-port`, `--mqtt-user`,
-`--mqtt-password-file`, `--mqtt-topic`, `--mqtt-interval`, `--mqtt-tls`, `--mqtt-ca`, `--mqtt-qos`, `--mqtt-retain`
+`--mqtt-password-file`, `--mqtt-topic`, `--mqtt-interval`, `--mqtt-idle-after`, `--mqtt-idle-factor`, `--mqtt-tls`, `--mqtt-ca`, `--mqtt-qos`, `--mqtt-retain`
 (`robot-tank-bridge --help`). Пароль — лише через `ROBOT_MQTT_PASSWORD` або файл, не в командному рядку.
 
 ```bash

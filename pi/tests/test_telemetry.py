@@ -88,6 +88,7 @@ def test_silent_client_while_moving_gets_no_polls(tbridge):
     c = _client(br)
     c.sendall(b"M 300 300\n")
     assert _readline(c) == b"OK\n"
+    assert br.client_last_move > 0
     assert _wait(lambda: sink.messages and sink.messages[-1]["target_left"] == 300)
     time.sleep(0.6)  # the client went quiet: polls must stop so the firmware failsafe can fire
     before = fw.count("Q")
@@ -143,6 +144,7 @@ def test_tank_client_through_held_port(tbridge):
 class FakeBridgeView:
     client_connected = False
     client_last_line = 0.0
+    client_last_move = 0.0
 
     def __init__(self):
         self.sent: list[str] = []
@@ -155,7 +157,7 @@ class FakeBridgeView:
 
 def test_interval_grid_and_null_battery():
     sink = ListSink()
-    tel = Telemetry(sink, interval=1.0)
+    tel = Telemetry(sink, interval=1.0, idle_factor=1)
     view = FakeBridgeView()
     for now in (100.0, 100.5, 100.99, 101.0, 101.2, 102.05, 110.0, 110.5, 111.0):
         tel.tick(view, now)
@@ -200,3 +202,34 @@ def test_mqtt_sink_publishes_each_field():
         ("robot/telemetry/failsafe", "false", True),
         ("robot/telemetry/battery_block_mv", "null", True),
     ]
+
+
+def test_idle_slows_down_and_drive_wakes_up():
+    sink = ListSink()
+    tel = Telemetry(sink, interval=1.0, idle_after=10.0, idle_factor=10)
+    view = FakeBridgeView()
+    view.client_last_move = 0.0
+    t = 0.0
+    while t < 40.0:  # at rest from the start: 1 s polls for 10 s, then every 10 s
+        tel.tick(view, 100.0 + t)
+        t = round(t + 0.1, 1)
+    polls = len(sink.messages)
+    assert 10 + 3 <= polls <= 11 + 3, polls
+    view.client_last_move = 140.05  # the client sends M: poll at once, back to 1 s
+    tel.tick(view, 140.1)
+    assert len(sink.messages) == polls + 1
+    tel.tick(view, 140.6)
+    assert len(sink.messages) == polls + 1
+    tel.tick(view, 141.1)
+    assert len(sink.messages) == polls + 2
+
+
+def test_moving_status_keeps_fast_interval():
+    sink = ListSink()
+    tel = Telemetry(sink, interval=1.0, idle_after=2.0, idle_factor=10)
+    view = FakeBridgeView()
+    view.client_last_move = 0.0
+    view.inject = lambda cmd, cb: (cb({"Q": "ST 300 300 280 280 0", "B": "BAT 1 1"}[cmd]), True)[1]
+    for i in range(100):
+        tel.tick(view, 100.0 + i * 0.1)
+    assert len(sink.messages) == 10  # still once a second after idle_after
