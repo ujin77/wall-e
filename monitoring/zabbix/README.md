@@ -1,16 +1,15 @@
 # Zabbix: моніторинг телеметрії Wall-e
 
-Шаблон **Wall-e by MQTT** читає MQTT-телеметрію мосту (`robot-tank-bridge`, див.
+Шаблон **Wall-e by MQTT** для **Zabbix 8.0 і новіших** читає MQTT-телеметрію мосту (`robot-tank-bridge`, див.
 [`docs/network.md`](../../docs/network.md#mqtt-телеметрія)) через Zabbix agent 2 і дає елементи даних,
 тригери, графіки й дашборд.
 
 | Файл | Для чого |
 |---|---|
-| [`wall-e_mqtt_zbx70.yaml`](wall-e_mqtt_zbx70.yaml) | Zabbix 7.0 (і новіші 7.x) |
-| [`wall-e_mqtt_zbx80.yaml`](wall-e_mqtt_zbx80.yaml) | Zabbix 8.0 |
-| [`generate.py`](generate.py) | генератор обох файлів: міняй його, а не YAML |
+| [`wall-e_mqtt_zbx80.yaml`](wall-e_mqtt_zbx80.yaml) | шаблон для імпорту (Zabbix 8.0+) |
+| [`generate.py`](generate.py) | генератор шаблону: міняй його, а не YAML |
 
-Обидва файли перевірені імпортом у Zabbix 7.0 і 8.0 (офіційні Docker-образи) і прогоном з
+Шаблон перевірений імпортом у Zabbix 8.0 (офіційний Docker-образ) і прогоном з
 агентом 2, mosquitto та фейковим мостом на справжньому `MqttSink`: значення приходять, тригери
 спрацьовують і знімаються.
 
@@ -43,7 +42,7 @@
    ```
 
    Порожні `{$WALLE.MQTT.USER}` / `{$WALLE.MQTT.PASSWORD}` означають «взяти з конфігу агента».
-3. **Імпорт**: *Data collection → Templates → Import*, файл під свою версію Zabbix.
+3. **Імпорт**: *Data collection → Templates → Import*, файл `wall-e_mqtt_zbx80.yaml`.
 4. **Вузол** з `Hostname` агента, прив'язати шаблон, задати макроси:
    * `{$WALLE.MQTT.BROKER}`: `tcp://broker:1883`, `tls://broker:8883` або `ws://broker:port`;
    * `{$WALLE.MQTT.TOPIC}`: префікс мосту (`--mqtt-topic` / `robot_mqtt_topic`, типово `wall-e`).
@@ -103,8 +102,7 @@ Wi-Fi; журнал подій прошивки. Відкривається з �
 
 ## Зміни шаблону
 
-Шаблон описаний один раз у [`generate.py`](generate.py) і записується для кожної версії Zabbix
-(формати 7.0 і 8.0 для того, що тут використано, відрізняються лише рядком `version`):
+Шаблон описаний у [`generate.py`](generate.py), YAML для імпорту генерується з нього:
 
 ```sh
 pip install pyyaml

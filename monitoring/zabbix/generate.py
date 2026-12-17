@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Generate the Zabbix template for the Wall-e MQTT telemetry (one YAML per Zabbix version).
+"""Generate the Zabbix 8.0+ template for the Wall-e MQTT telemetry.
 
-The template is described once below and written out for every version in VERSIONS; the
-export formats of 7.0 and 8.0 differ only in the version tag for what this template uses.
-
-    python3 monitoring/zabbix/generate.py      # rewrites wall-e_mqtt_zbx<ver>.yaml next to it
+    python3 monitoring/zabbix/generate.py      # rewrites wall-e_mqtt_zbx80.yaml next to it
 
 Needs PyYAML. UUIDs are derived from names (uuid5), so regenerating gives a stable diff;
 renaming an item/trigger/graph gives it a new UUID (Zabbix then treats it as a new object).
@@ -18,7 +15,7 @@ from pathlib import Path
 import yaml
 
 HERE = Path(__file__).resolve().parent
-VERSIONS = ("7.0", "8.0")
+VERSION = "8.0"  # export format version; Zabbix 8.0 and newer import it
 TEMPLATE = "Wall-e by MQTT"
 GROUP = "Templates/Robots"
 NS = uuid.UUID("5f0c4d1e-7a52-4c55-9d0e-3b8a2f6e9a10")  # fixed namespace for uuid5
@@ -834,22 +831,21 @@ _Dumper.add_representer(str, _str)
 
 
 def main() -> None:
-    for version in VERSIONS:
-        path = HERE / f"wall-e_mqtt_zbx{version.replace('.', '')}.yaml"
-        text = yaml.dump(
-            export(version),
-            Dumper=_Dumper,
-            sort_keys=False,
-            allow_unicode=True,
-            width=120,
-            indent=2,
-        )
-        path.write_text(text, encoding="utf-8")
-        print(
-            f"{path.name}: {len(ITEMS)} items, "
-            f"{sum(len(i.get('triggers', [])) for i in ITEMS) + len(TRIGGERS)} triggers, "
-            f"{len(GRAPHS)} graphs"
-        )
+    path = HERE / f"wall-e_mqtt_zbx{VERSION.replace('.', '')}.yaml"
+    text = yaml.dump(
+        export(VERSION),
+        Dumper=_Dumper,
+        sort_keys=False,
+        allow_unicode=True,
+        width=120,
+        indent=2,
+    )
+    path.write_text(text, encoding="utf-8")
+    print(
+        f"{path.name}: {len(ITEMS)} items, "
+        f"{sum(len(i.get('triggers', [])) for i in ITEMS) + len(TRIGGERS)} triggers, "
+        f"{len(GRAPHS)} graphs"
+    )
 
 
 if __name__ == "__main__":
