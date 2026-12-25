@@ -99,7 +99,7 @@ avahi-browse -rt _wall-e._tcp         # пакет avahi-utils
 Щойно в статусі видно рух або клієнт надіслав `M`, міст одразу опитує й повертається до інтервалу 1 с.
 Поки брокер недоступний, повідомлення не накопичуються (застаріла телеметрія не потрібна), а paho перепідключається сам.
 
-Моніторинг у Zabbix 7.0 / 8.0 (агент 2, тригери, дашборд): [`monitoring/zabbix`](../monitoring/zabbix/README.md).
+Моніторинг у Zabbix 8.0+ (агент 2, тригери, дашборд): [`monitoring/zabbix`](../monitoring/zabbix/README.md).
 
 Ansible (`group_vars`/`host_vars`, пароль — в ansible-vault):
 
