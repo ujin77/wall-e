@@ -424,8 +424,8 @@ def main(argv: list[str] | None = None) -> int:
 
     m = p.add_argument_group(
         "MQTT telemetry",
-        "Publish status (Q) and battery (B) once per interval. Enabled when a broker host is set. "
-        "Every option also reads a ROBOT_MQTT_* environment variable (the systemd unit's "
+        "Publish status (Q) and battery (B, I) once per interval. Enabled when a broker host is "
+        "set. Every option also reads a ROBOT_MQTT_* environment variable (the systemd unit's "
         "EnvironmentFile); the password is read only from $ROBOT_MQTT_PASSWORD or a file, "
         "never from the command line.",
     )

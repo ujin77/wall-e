@@ -60,6 +60,7 @@ class TankLink:
         on_log(direction, line, quiet)   direction: tx | rx | info | error
         on_status(fields)         ints from ST (5, or more on newer firmware)
         on_battery(mv)            filtered mV, or None (ERR NODATA)
+        on_current(cur)           (filtered mA, over range), or None (no data / old firmware)
         on_result(tag, cmd, reply, error)   for commands queued with send()
     """
 
@@ -83,6 +84,7 @@ class TankLink:
         self.on_log: Callable[[str, str, bool], None] = _noop
         self.on_status: Callable[[list[int]], None] = _noop
         self.on_battery: Callable[[int | None], None] = _noop
+        self.on_current: Callable[[tuple[int, bool] | None], None] = _noop
         self.on_result: Callable[[Any, str, str | None, str | None], None] = _noop
 
         self._jobs: queue.Queue = queue.Queue()
@@ -251,12 +253,21 @@ class TankLink:
             fields = parse_fields(reply, "BAT", 2)
             if fields:
                 self.on_battery(fields[0])
+            fields = parse_fields(self._current_reply(tank), "CUR", 3)
+            self.on_current((fields[0], bool(fields[2])) if fields else None)
         except TankError:
             self.on_battery(None)
         except TankTimeout:
             pass
         finally:
             lt.quiet = False
+
+    @staticmethod
+    def _current_reply(tank: Tank) -> str:
+        try:
+            return tank.command("I")
+        except TankError:  # ERR CMD: firmware before 0.5.0 measures no current
+            return ""
 
     def _do_job(self, tank: Tank, job: tuple) -> None:
         if job[0] == "cmd":

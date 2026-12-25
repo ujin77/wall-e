@@ -1,4 +1,4 @@
-"""Bridge telemetry: Q/B polling shared with a remote client, failsafe guard, MQTT sink."""
+"""Bridge telemetry: Q/B/I polling shared with a remote client, failsafe guard, MQTT sink."""
 
 import socket
 import threading
@@ -54,6 +54,8 @@ def test_publishes_without_client(tbridge):
     assert _wait(lambda: len(sink.messages) >= 3)
     msg = sink.messages[-1]
     assert msg["battery_mv"] == 13200 and msg["battery_block_mv"] == 13190
+    assert msg["battery_ma"] == 1840 and msg["battery_block_ma"] == 1905
+    assert msg["battery_over_range"] is False
     assert msg["target_left"] == 0 and msg["failsafe"] is False
     assert msg["client_connected"] is False
     assert len(fw.opened) == 1 and not fw.opened[0].closed  # held open, not per poll
@@ -152,7 +154,7 @@ class FakeBridgeView:
 
     def inject(self, cmd, on_reply):
         self.sent.append(cmd)
-        on_reply({"Q": "ST 0 0 0 0 0", "B": "ERR NODATA"}[cmd])
+        on_reply({"Q": "ST 0 0 0 0 0", "B": "ERR NODATA", "I": "ERR NODATA"}[cmd])
         return True
 
 
@@ -165,6 +167,17 @@ def test_interval_grid_and_null_battery():
     # 100, 101, 102.05 (on the grid), then 110 after a stall restarts it, 111
     assert view.sent.count("Q") == 5
     assert sink.messages[0]["battery_mv"] is None  # ERR NODATA
+    assert sink.messages[0]["battery_ma"] is None
+
+
+def test_old_firmware_without_current():
+    sink = ListSink()
+    view = FakeBridgeView()
+    replies = {"Q": "ST 0 0 0 0 0", "B": "BAT 13200 13190", "I": "ERR CMD"}
+    view.inject = lambda cmd, cb: (cb(replies[cmd]), True)[1]
+    Telemetry(sink).tick(view, 100.0)
+    assert sink.messages[0]["battery_mv"] == 13200
+    assert sink.messages[0]["battery_ma"] is None
 
 
 def test_mqtt_sink_settings():
@@ -230,7 +243,8 @@ def test_moving_status_keeps_fast_interval():
     tel = Telemetry(sink, interval=1.0, idle_after=2.0, idle_factor=10)
     view = FakeBridgeView()
     view.client_last_move = 0.0
-    view.inject = lambda cmd, cb: (cb({"Q": "ST 300 300 280 280 0", "B": "BAT 1 1"}[cmd]), True)[1]
+    replies = {"Q": "ST 300 300 280 280 0", "B": "BAT 1 1", "I": "CUR 1 1 0"}
+    view.inject = lambda cmd, cb: (cb(replies[cmd]), True)[1]
     for i in range(100):
         tel.tick(view, 100.0 + i * 0.1)
     assert len(sink.messages) == 10  # still once a second after idle_after

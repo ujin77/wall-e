@@ -1,4 +1,4 @@
-"""Telemetry for robot-tank-bridge: poll Q and B once a second and publish them over MQTT.
+"""Telemetry for robot-tank-bridge: poll Q, B and I once a second and publish them over MQTT.
 
 The bridge owns the UART, so the poller does not talk to it directly: it asks the bridge to
 inject a command line (Bridge.inject) and gets the reply in a callback. See bridge.py for how
@@ -70,9 +70,9 @@ def _ints(reply: str | None, prefix: str, count: int) -> list[int] | None:
 
 
 class Telemetry:
-    """One poll cycle per interval: Q, then B, then one telemetry message.
+    """One poll cycle per interval: Q, then B, then I, then one telemetry message.
 
-    Failsafe: Q and B reset the firmware's host-silence timer like any valid command. So while a
+    Failsafe: Q, B and I reset the firmware's host-silence timer like any valid command. So while a
     remote client is connected the poller only runs when that cannot keep a runaway tank going:
     * the client sent a command within CLIENT_ACTIVE (it is alive; the deadline moves <= 0.5 s), or
     * the last status showed the tank at rest and the client has sent nothing since.
@@ -103,6 +103,7 @@ class Telemetry:
         self._busy = False
         self._sent_at = 0.0
         self._status: list[int] | None = None
+        self._battery: list[int] | None = None
         self._rest_at: float | None = None  # when the last at-rest status was requested
         self._skipped = False
 
@@ -173,10 +174,18 @@ class Telemetry:
             self._publish(st, None)
 
     def _on_battery(self, reply: str | None) -> None:
-        # ERR NODATA (no divider / no sample yet) or a timeout -> battery fields are null
-        self._publish(self._status, _ints(reply, "BAT", 2))
+        # ERR NODATA (no INA226 / no sample yet) or a timeout -> battery fields are null
+        self._battery = _ints(reply, "BAT", 2)
+        if not self._bridge.inject("I", self._on_current):
+            self._publish(self._status, self._battery)
 
-    def _publish(self, st: list[int] | None, bat: list[int] | None) -> None:
+    def _on_current(self, reply: str | None) -> None:
+        # also null with firmware before 0.5.0: it answers ERR CMD
+        self._publish(self._status, self._battery, _ints(reply, "CUR", 3))
+
+    def _publish(
+        self, st: list[int] | None, bat: list[int] | None, cur: list[int] | None = None
+    ) -> None:
         """One message: controller fields (null when it was not polled) + Pi stats."""
         self._busy = False
         data = {
@@ -189,6 +198,9 @@ class Telemetry:
             "failsafe": bool(st[4]) if st else None,
             "battery_mv": bat[0] if bat else None,
             "battery_block_mv": bat[1] if bat else None,
+            "battery_ma": cur[0] if cur else None,
+            "battery_block_ma": cur[1] if cur else None,
+            "battery_over_range": bool(cur[2]) if cur else None,
             "client_connected": self._bridge.client_connected,
         }
         if self.host_stats is not None:

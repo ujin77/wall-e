@@ -96,6 +96,7 @@ class Bridge(QObject):
     log = Signal(str, str, bool)
     status = Signal(list)
     battery = Signal(object)
+    current = Signal(object)
     result = Signal(object, str, object, object)
     check = Signal(object)
     checks_done = Signal()
@@ -105,6 +106,7 @@ class Bridge(QObject):
         link.on_log = self.log.emit
         link.on_status = self.status.emit
         link.on_battery = self.battery.emit
+        link.on_current = self.current.emit
         link.on_result = self.result.emit
 
 
@@ -381,11 +383,13 @@ class MainWindow(QMainWindow):
         g.addWidget(self.failsafe_label, 3, 1)
         g.addWidget(QLabel("Батарея:"), 4, 0)
         self.battery_label = QLabel("—")
-        g.addWidget(self.battery_label, 4, 1, 1, 2)
+        g.addWidget(self.battery_label, 4, 1)
+        self.current_label = QLabel("")
+        g.addWidget(self.current_label, 4, 2)
         self.poll_check = QCheckBox("Опитувати статус")
         self.poll_check.setChecked(True)
         self.poll_check.setToolTip(
-            "Q кожні 250 мс і B кожні 2 с.\n"
+            "Q кожні 250 мс, B та I кожні 2 с.\n"
             "Будь-яка команда скидає таймер failsafe — вимкни, щоб перевірити T."
         )
         g.addWidget(self.poll_check, 5, 0, 1, 3)
@@ -500,6 +504,7 @@ class MainWindow(QMainWindow):
         b.log.connect(self.on_log)
         b.status.connect(self.on_status)
         b.battery.connect(self.on_battery)
+        b.current.connect(self.on_current)
         b.result.connect(self.on_result)
         b.check.connect(self.on_check)
         b.checks_done.connect(self.on_checks_done)
@@ -638,6 +643,7 @@ class MainWindow(QMainWindow):
             self._tracks_zero()
             self.failsafe_label.setText("—")
             self.battery_label.setText("—")
+            self.current_label.setText("")
             for bar in self.bars.values():
                 bar.set_value(0)
 
@@ -825,10 +831,20 @@ class MainWindow(QMainWindow):
         if mv is None:
             self.battery_label.setText("немає даних (ERR NODATA)")
             self.battery_label.setStyleSheet(f"color: {GREY};")
+            self.current_label.setText("")
             return
         color = RED if mv < 11200 else ORANGE if mv < 12000 else GREEN
         self.battery_label.setText(f"{mv / 1000:.2f} В")
         self.battery_label.setStyleSheet(f"color: {color}; font-weight: bold;")
+
+    def on_current(self, cur) -> None:
+        if cur is None:
+            self.current_label.setText("")
+            return
+        ma, over = cur
+        self.current_label.setText(f"{'> ' if over else ''}{ma / 1000:.2f} А")
+        self.current_label.setStyleSheet(f"color: {RED};" if over else "")
+        self.current_label.setToolTip("Струм вищий за межу вимірювання INA226" if over else "")
 
     def on_log(self, direction: str, line: str, quiet: bool) -> None:
         if quiet and not self.quiet_check.isChecked():

@@ -65,6 +65,19 @@ class Battery:
 
 
 @dataclass(frozen=True)
+class Current:
+    """Battery current, reply to I; positive = discharge."""
+
+    ma: int
+    block_ma: int
+    over: bool  # at the limit of the INA226 range: the real current is higher
+
+    @property
+    def amps(self) -> float:
+        return self.ma / 1000
+
+
+@dataclass(frozen=True)
 class Storage:
     """Settings storage (FRAM) state, reply to F."""
 
@@ -280,6 +293,10 @@ class Tank:
 
     def battery(self) -> Battery:
         return Battery(*_ints(self.command("B"), "BAT", 2))
+
+    def current(self) -> Current:
+        ma, block_ma, over = _ints(self.command("I"), "CUR", 3)
+        return Current(ma, block_ma, bool(over))
 
     def battery_calibrate(self, mv: int) -> None:
         self._ok(f"B CAL {int(mv)}")

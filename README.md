@@ -1,7 +1,7 @@
 # wall-e
 
 Гусенична платформа: 2× GB37-3540 (12 В), 2× BTS7960, моторами керує STM32F103 (Blue Pill),
-Raspberry Pi — «мозок», зв'язок з Pi по UART (USART1 Blue Pill, 115200 8N1). Живлення — LiFePO4 4S.
+Raspberry Pi — «мозок», зв'язок з Pi по UART (USART1 Blue Pill, 115200 8N1). Живлення — LiFePO4 4S, напругу і струм батареї міряє INA226.
 
 ## Структура
 
