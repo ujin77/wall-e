@@ -56,26 +56,28 @@ avahi-browse -rt _wall-e._tcp         # пакет avahi-utils
 
 ## MQTT-телеметрія
 
-Міст може раз на секунду опитувати контролер (`Q` і `B`) і публікувати результат на MQTT-брокер.
+Міст може раз на секунду опитувати контролер (`Q`, `B` та `I`) і публікувати результат на MQTT-брокер.
 Вмикається, коли задано брокер; потрібен extra `mqtt` (`pip install 'robot-pi[mqtt]'`, Ansible ставить сам).
 
 | Топік | Що там |
 |---|---|
 | `<topic>/telemetry` | JSON раз на інтервал, див. нижче |
 | `<topic>/telemetry/<поле>` | те саме, кожне поле окремим топіком: `wall-e/telemetry/battery_mv` → `13200`, `…/failsafe` → `false`, без заміру батареї — `null` |
-| `<topic>/event` | асинхронні рядки прошивки як є: `EV BOOT tank_fw 0.4.0`, `EV FAILSAFE`, `EV NOFRAM` |
+| `<topic>/event` | асинхронні рядки прошивки як є: `EV BOOT tank_fw 0.4.0`, `EV FAILSAFE`, `EV NOFRAM`, `EV NOINA` |
 | `<topic>/status` | `online` / `offline`, retained; `offline` — також last will (Pi зникла з мережі) |
 
 ```json
 {"ts": 1797415104.63, "mcu_online": true,
  "target_left": 0, "target_right": 0, "current_left": 0, "current_right": 0, "failsafe": false,
- "battery_mv": 13200, "battery_block_mv": 13190, "client_connected": false,
+ "battery_mv": 13200, "battery_block_mv": 13190,
+ "battery_ma": 1840, "battery_block_ma": 1905, "battery_over_range": false, "client_connected": false,
  "pi_cpu_temp": 48.3, "pi_cpu_percent": 7.5, "pi_cpu_freq_mhz": 1500, "pi_load1": 0.42,
  "pi_mem_used_percent": 25.0, "pi_disk_used_percent": 31.2, "pi_throttled": 0,
  "pi_undervoltage": false, "pi_undervoltage_seen": false, "pi_wifi_rssi": -58, "pi_uptime": 12345}
 ```
 
-`target_*`/`current_*`/`failsafe` — з `ST`, `battery_*` — з `BAT` (`null`, якщо `B` відповів `ERR NODATA`),
+`target_*`/`current_*`/`failsafe` — з `ST`, `battery_mv`/`battery_block_mv` — з `BAT` (`null`, якщо `B` відповів `ERR NODATA`),
+`battery_ma`/`battery_block_ma`/`battery_over_range` — струм батареї з `CUR` (`null` без INA226 або з прошивкою до 0.5.0),
 `client_connected` — чи керує зараз хтось через міст, `ts` — Unix-час на Pi.
 `mcu_online: false` — контролер цього разу не опитувався (порт не відкрився, немає відповіді
 або опитування на паузі, див. нижче): поля STM32 тоді `null`, а стан Pi все одно публікується.

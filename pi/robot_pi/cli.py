@@ -65,6 +65,14 @@ def main(argv: list[str] | None = None) -> int:
             elif args.cmd == "battery":
                 b = tank.battery()
                 print(f"{b.volts:.3f} V (block {b.block_mv} mV)")
+                try:
+                    c = tank.current()
+                except TankError as e:
+                    if e.code != "CMD":  # firmware before 0.5.0 has no I command
+                        raise
+                else:
+                    over = ", ABOVE THE MEASURING RANGE" if c.over else ""
+                    print(f"{c.amps:.3f} A (block {c.block_ma} mA{over})")
             elif args.cmd == "stop":
                 tank.stop()
             elif args.cmd == "estop":

@@ -28,7 +28,7 @@ class SimulatedTank:
         self.target = [0, 0]
         self.current = [0.0, 0.0]
         self.failsafe = False
-        self.scale = self.nominal = 5700
+        self.scale = self.nominal = 12500
         self.fram: dict[str, int] | None = None  # saved record; None = blank chip
         self.fram_present = True
         self._last_cmd = self._last_tick = time.monotonic()
@@ -154,6 +154,13 @@ class SimulatedTank:
             return self._emit(f"VER tank_fw {SIM_VERSION}")
         if cmd == "B":
             return self._battery(args)
+        if cmd == "I":
+            if args:
+                return self._emit("ERR ARGS")
+            if self.battery_mv is None:
+                return self._emit("ERR NODATA")
+            ma = 350 + int(sum(abs(c) for c in self.current))  # idle + ~1 A per track at 100 %
+            return self._emit(f"CUR {ma} {ma + 12} 0")
         if cmd == "F":
             if args:
                 return self._emit("ERR ARGS")
@@ -196,7 +203,10 @@ class SimulatedTank:
                 return self._emit("ERR RANGE")
             if self.battery_mv is None:
                 return self._emit("ERR NODATA")
-            self.scale = self.scale * mv // self.battery_mv
+            scale = self.scale * mv // self.battery_mv
+            if not self.nominal * 95 <= scale * 100 <= self.nominal * 105:
+                return self._emit("ERR RANGE")
+            self.scale = scale
             self.battery_mv = mv
             return self._store()
         if sub in ("RST", "SCL") and len(args) == 1:

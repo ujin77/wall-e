@@ -4,6 +4,7 @@
 // Host   : Raspberry Pi over USART1 (PA9 TX, PA10 RX), 115200 8N1,
 //          line-based ASCII protocol (see docs/protocol.md). The board's USB is not used.
 // Display: SSD1306 128x64 I2C status screen (optional, auto-detected)
+// Battery: INA226 I2C voltage + current monitor (addr 0x40) on the same bus
 // Storage: MB85RC256V I2C FRAM (32 KB, addr 0x50) on the same bus: calibration + settings
 //
 // Arduino IDE, Tools:
@@ -17,8 +18,8 @@
 // Pin map:
 //   PA6  TIM3_CH1  LEFT  RPWM        PB12  LEFT  R_EN + L_EN
 //   PA7  TIM3_CH2  LEFT  LPWM        PB13  RIGHT R_EN + L_EN
-//   PB0  TIM3_CH3  RIGHT RPWM        PA0   battery divider (ADC12_IN0)
-//   PB1  TIM3_CH4  RIGHT LPWM        PB6/PB7  I2C1 SCL/SDA (OLED, FRAM)
+//   PB0  TIM3_CH3  RIGHT RPWM        PA0   free
+//   PB1  TIM3_CH4  RIGHT LPWM        PB6/PB7  I2C1 SCL/SDA (OLED, FRAM, INA226)
 //   PC13 onboard LED (active low)    PA9/PA10 USART1 TX/RX (host)
 //
 // Timer usage:
@@ -30,8 +31,9 @@
 // Host link notes:
 //   - opening the port does not reset the MCU and EV BOOT is sent at power-up only:
 //     the host checks the link with V instead of waiting for EV BOOT.
-//   - B SCL reports mV per unit of ADC_bat/ADC_vrefint.
+//   - B SCL reports the voltage scale in 0.1 uV per INA226 LSB (nominal 12500 = 1.25 mV).
 //   - EV NOFRAM follows EV BOOT when the FRAM does not answer; F reports the storage state.
+//   - EV NOINA follows EV BOOT when the INA226 does not answer (B and I give ERR NODATA).
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -39,7 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.4.0"
+#define FW_VERSION "0.5.0"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -59,9 +61,8 @@ static const PinName  PIN_R_RPWM   = PB_0_ALT1;  // TIM3_CH3
 static const PinName  PIN_R_LPWM   = PB_1_ALT1;  // TIM3_CH4
 static const uint32_t PIN_EN_LEFT  = PB12;
 static const uint32_t PIN_EN_RIGHT = PB13;
-static const uint32_t PIN_BAT      = PA0;
 static const uint32_t STATUS_LED_PIN = PC13;       // active low
-static const uint32_t I2C_SCL_PIN  = PB6;         // I2C1: OLED + FRAM
+static const uint32_t I2C_SCL_PIN  = PB6;         // I2C1: OLED + FRAM + INA226
 static const uint32_t I2C_SDA_PIN  = PB7;
 
 // Motors on a tank are mounted mirrored: flip one so that +speed means "forward" for both
@@ -79,20 +80,21 @@ static const uint16_t DEFAULT_TIMEOUT_MS = 1000;   // failsafe: stop if host is 
 
 static const int16_t SPEED_MAX = 1000;            // protocol speed range: -1000..+1000
 
-// Battery: BAT+ -- R1 --+-- R2 -- GND, midpoint to PA0 (+100 nF to GND).
-// PA0 is NOT 5 V tolerant: keep the pin below 3.3 V at the highest pack voltage.
-// 47k/10k: 14.6 V -> 2.56 V, full scale ~18.8 V. The old 150k/10k divider also works
-// (set R1 = 150000), just with ~3.5x coarser resolution.
-static const uint32_t BAT_R1          = 47000;    // ohm, 1 %
-static const uint32_t BAT_R2          = 10000;    // ohm, 1 %
-// VDDA is not trusted: every battery sample is divided by a VREFINT sample taken right after it.
-// F1 has no factory VREFINT calibration (datasheet: 1.16..1.24 V) -> calibrate with B CAL.
-static const uint32_t VREFINT_MV      = 1200;
-static const uint8_t  BAT_OVERSAMPLE  = 16;       // sample pairs per block
-static const uint32_t BAT_SAMPLE_US   = 1000;     // one pair every 1 ms -> block every 16 ms
-static const uint8_t  BAT_FILTER_SHIFT = 4;       // IIR alpha = 1/16 per block -> tau ~250 ms
-// mV = K * sum(bat) / sum(vref);  K = VREFINT_mV * (R1 + R2) / R2  (= 6840 for 47k/10k)
-static const uint16_t BAT_K_NOMINAL = (uint16_t)(VREFINT_MV * (BAT_R1 + BAT_R2) / BAT_R2);
+// Battery monitor: INA226 module on I2C1 (A0/A1 open or on GND -> 0x40), high side:
+// BAT+ -> module input, module output -> BTS7960 + DC-DC. Power the module from 3.3 V: its
+// pull-ups go to VCC and the FRAM on the same bus does not tolerate 5 V.
+static const uint8_t  INA_I2C_ADDR     = 0x40;
+// Current shunt, micro-ohm: R010 on the module = 10000. The INA226 measures up to +-81.92 mV:
+// 10 mOhm -> +-8.19 A, an external 50 A / 75 mV shunt (1500) -> +-54.6 A.
+static const int32_t  INA_SHUNT_UOHM   = 10000;
+// 16 averages, 588 us bus + 588 us shunt conversions, continuous -> a new pair every ~19 ms
+static const uint16_t INA_CONFIG       = 0x44DF;
+static const uint32_t INA_POLL_MS      = 5;       // how often to look for a finished conversion
+static const uint32_t INA_LOST_MS      = 1000;    // no data this long -> ERR NODATA, search again
+static const uint32_t INA_PROBE_MS     = 1000;    // search period while the module is missing
+static const uint8_t  BAT_FILTER_SHIFT = 4;       // IIR alpha = 1/16 per pair -> tau ~300 ms
+// Battery scale K: 0.1 uV per LSB of the bus voltage register, nominal 1.25 mV. B CAL trims it.
+static const uint16_t BAT_K_NOMINAL    = 12500;
 
 // FRAM (MB85RC256V): 7-bit address 0x50 + A2..A0 straps. The settings record lives at FRAM_REC_ADDR.
 static const uint8_t  FRAM_I2C_ADDR = 0x50;
@@ -100,6 +102,7 @@ static const uint16_t FRAM_REC_ADDR = 0x0000;
 
 // OLED
 static const uint32_t OLED_FRAME_MS = 200;        // new frame every 200 ms, sent one row per loop pass
+static const uint32_t OLED_VERSION_MS = 3000;     // show the firmware version this long after power-up
 static const uint32_t LINK_TIMEOUT_MS = 1000;     // "LINK" on screen if the host spoke within this time
 
 // The host link is USART1. With USB CDC enabled the core maps Serial to the USB port instead.
@@ -271,61 +274,107 @@ static void setupControlTick() {
 }
 
 // ---------------------------------------------------------------------------
-// Battery voltage (paired BAT/VREFINT samples, rate-limited, polled from loop)
+// Battery voltage and current: INA226 on I2C1, polled from loop()
 // ---------------------------------------------------------------------------
 
+static const uint8_t INA_REG_CONFIG = 0x00;
+static const uint8_t INA_REG_SHUNT  = 0x01;       // signed, 2.5 uV per LSB
+static const uint8_t INA_REG_BUS    = 0x02;       // 1.25 mV per LSB
+static const uint8_t INA_REG_MASK   = 0x06;
+static const uint8_t INA_REG_MFR_ID = 0xFE;
+static const uint8_t INA_REG_DIE_ID = 0xFF;
+static const uint16_t INA_CVRF      = 1U << 3;    // conversion ready, cleared by reading the register
+static const int16_t  INA_SHUNT_FULL = 32760;     // at the limit of the range: real current is higher
+
 static uint16_t batK = BAT_K_NOMINAL;
-static uint32_t adcSumBat, adcSumRef;
-static uint8_t  adcCount;
-static uint8_t  adcDiscardBlocks = 3;   // let the divider capacitor and VREFINT settle
-static uint32_t adcLastUs;
+static bool     inaPresent;
+static uint32_t inaPollMs;             // last poll or search
+static uint32_t inaDataMs;             // last good voltage/current pair
 static int32_t  batFiltQ4;             // filtered mV << 4
-static uint16_t batLastBlockMv;        // last unfiltered block, mV
-static bool     batValid;
+static uint16_t batLastBlockMv;        // last unfiltered value, mV
+static int32_t  curFiltQ4;             // filtered mA << 4, > 0 = discharge
+static int32_t  curLastBlockMa;        // last unfiltered value, mA
+static bool     curOver;               // last value is at the limit of the measuring range
+static bool     batValid;              // voltage and current are both valid
 
+// >5 % off nominal is a wiring problem, not calibration (INA226 gain error is ~0.1 %)
 static bool batKInRange(uint32_t k) {
-  return k > BAT_K_NOMINAL * 3UL / 4 && k < BAT_K_NOMINAL * 5UL / 4;
+  return k >= BAT_K_NOMINAL * 95UL / 100 && k <= BAT_K_NOMINAL * 105UL / 100;
 }
 
-static void setupAdc() {
-  analogReadResolution(12);
-  pinMode(PIN_BAT, INPUT_ANALOG);
+static bool inaRead(uint8_t reg, uint16_t &value) {
+  Wire.beginTransmission(INA_I2C_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;      // repeated start
+  if (Wire.requestFrom(INA_I2C_ADDR, (uint8_t)2) != 2) return false;
+  uint8_t hi = (uint8_t)Wire.read();                       // MSB first
+  uint8_t lo = (uint8_t)Wire.read();
+  value = (uint16_t)((hi << 8) | lo);
+  return true;
 }
 
-static void batteryBlockDone(uint32_t sumBat, uint32_t sumRef) {
-  if (adcDiscardBlocks) { adcDiscardBlocks--; return; }
-  if (sumRef == 0) return;
-  uint16_t mv = (uint16_t)(((uint64_t)sumBat * batK + sumRef / 2) / sumRef);
+static bool inaWrite(uint8_t reg, uint16_t value) {
+  Wire.beginTransmission(INA_I2C_ADDR);
+  Wire.write(reg);
+  Wire.write((uint8_t)(value >> 8));
+  Wire.write((uint8_t)value);
+  return Wire.endTransmission() == 0;
+}
+
+// Find and configure the module. The ID check rejects an INA219: same address, other registers.
+static void inaBegin() {
+  uint16_t mfr, die;
+  inaPresent = inaRead(INA_REG_MFR_ID, mfr) && mfr == 0x5449 &&
+               inaRead(INA_REG_DIE_ID, die) && (die & 0xFFF0) == 0x2260 &&
+               inaWrite(INA_REG_CONFIG, INA_CONFIG);
+  inaPollMs = inaDataMs = millis();
+}
+
+static void batterySample(uint16_t bus, int16_t shunt) {
+  uint16_t mv = (uint16_t)(((uint32_t)bus * batK + 5000) / 10000);
+  int32_t ma = (int32_t)shunt * 2500 / INA_SHUNT_UOHM;
   batLastBlockMv = mv;
-  int32_t sample = (int32_t)mv << 4;
+  curLastBlockMa = ma;
+  curOver = shunt >= INA_SHUNT_FULL || shunt <= -INA_SHUNT_FULL;
+  int32_t v = (int32_t)mv * 16, i = ma * 16;
   if (!batValid) {
-    batFiltQ4 = sample;
+    batFiltQ4 = v;
+    curFiltQ4 = i;
     batValid = true;
   } else {
-    batFiltQ4 += (sample - batFiltQ4) >> BAT_FILTER_SHIFT;
+    batFiltQ4 += (v - batFiltQ4) >> BAT_FILTER_SHIFT;
+    curFiltQ4 += (i - curFiltQ4) >> BAT_FILTER_SHIFT;
   }
 }
 
-// Call often from loop(): takes one BAT + VREFINT pair every BAT_SAMPLE_US.
-// STM32duino analogRead() re-initialises the ADC each call (~0.1 ms per pair, blocking),
-// which is why the rate is limited. The control loop runs in the TIM2 interrupt and is unaffected.
+// Call often from loop(): one short register read per INA_POLL_MS, plus two when data is ready.
+// The module may be missing, or connected later: it is searched for every INA_PROBE_MS.
 static void pollBattery() {
-  uint32_t now = micros();
-  if (now - adcLastUs < BAT_SAMPLE_US) return;
-  adcLastUs = now;
+  uint32_t now = millis();
+  if (!inaPresent) {
+    if (now - inaPollMs >= INA_PROBE_MS) inaBegin();
+    return;
+  }
+  if (now - inaPollMs < INA_POLL_MS) return;
+  inaPollMs = now;
 
-  adcSumBat += analogRead(PIN_BAT);
-  adcSumRef += analogRead(AVREF);
-  if (++adcCount >= BAT_OVERSAMPLE) {
-    batteryBlockDone(adcSumBat, adcSumRef);
-    adcSumBat = 0;
-    adcSumRef = 0;
-    adcCount = 0;
+  uint16_t mask, bus, shunt;
+  if (inaRead(INA_REG_MASK, mask) && (mask & INA_CVRF) &&
+      inaRead(INA_REG_BUS, bus) && inaRead(INA_REG_SHUNT, shunt)) {
+    batterySample(bus, (int16_t)shunt);
+    inaDataMs = now;
+  } else if (now - inaDataMs >= INA_LOST_MS) {
+    batValid = false;
+    inaPresent = false;
   }
 }
 
 static uint16_t batteryMv() {
   return (uint16_t)((batFiltQ4 + 8) >> 4);
+}
+
+static int32_t batteryMa() {
+  return (curFiltQ4 + 8) >> 4;
 }
 
 // ---------------------------------------------------------------------------
@@ -337,13 +386,14 @@ static uint16_t batteryMv() {
 // All accesses happen from loop()/setup(), the same context as the OLED, so the bus needs no lock.
 
 static const uint32_t SETTINGS_MAGIC   = 0x454C4157;   // bytes "WALE" in FRAM (little endian)
-static const uint8_t  SETTINGS_VERSION = 1;
+static const uint8_t  SETTINGS_VERSION = 2;
+static const uint8_t  SETTINGS_VERSION_ADC = 1;        // fw 0.4: same layout, batK of the old ADC divider
 
 struct __attribute__((packed)) Settings {
   uint32_t magic;
   uint8_t  version;
   uint8_t  size;        // sizeof(Settings), guards against layout changes without a version bump
-  uint16_t batK;        // battery scale, mV per unit of sum(bat)/sum(vref)
+  uint16_t batK;        // battery scale, 0.1 uV per INA226 bus voltage LSB
   uint16_t accel;       // A, permille per second
   uint16_t decel;
   uint8_t  minDuty;     // D, 0..255
@@ -396,10 +446,10 @@ static bool framWrite(uint16_t mem, const uint8_t *buf, uint8_t n) {
 
 // Same limits as the B CAL / A / D / T commands
 static bool settingsValid(const Settings &st) {
-  if (st.magic != SETTINGS_MAGIC || st.version != SETTINGS_VERSION || st.size != sizeof(Settings))
-    return false;
+  if (st.magic != SETTINGS_MAGIC || st.size != sizeof(Settings)) return false;
+  if (st.version != SETTINGS_VERSION && st.version != SETTINGS_VERSION_ADC) return false;
   if (st.crc != settingsCrc(st)) return false;
-  if (!batKInRange(st.batK)) return false;
+  if (st.version == SETTINGS_VERSION && !batKInRange(st.batK)) return false;
   if (st.accel < 1 || st.accel > 20000 || st.decel < 1 || st.decel > 20000) return false;
   if (st.minDuty >= st.maxDuty) return false;
   if (st.timeoutMs != 0 && (st.timeoutMs < 50 || st.timeoutMs > 30000)) return false;
@@ -427,6 +477,10 @@ static void loadSettings() {
   Settings st;
   if (framRead(FRAM_REC_ADDR, reinterpret_cast<uint8_t *>(&st), sizeof(st)) && settingsValid(st)) {
     stored = st;
+    if (st.version == SETTINGS_VERSION_ADC) {   // keep A / D / T, drop the divider calibration
+      stored.version = SETTINGS_VERSION;
+      stored.batK = BAT_K_NOMINAL;
+    }
     recordValid = true;
   }
 }
@@ -449,7 +503,7 @@ static void setupI2c() {
   Wire.setSCL(I2C_SCL_PIN);
   Wire.setSDA(I2C_SDA_PIN);
   Wire.begin();
-  Wire.setClock(400000);               // FRAM: up to 1 MHz, SSD1306: 400 kHz
+  Wire.setClock(400000);               // FRAM: up to 1 MHz, SSD1306 and INA226: 400 kHz
 }
 
 // ---------------------------------------------------------------------------
@@ -503,10 +557,10 @@ static void handleBattery(char *p) {
     if (mv < 5000 || mv > 20000) { reply("ERR RANGE"); return; }
     if (!batValid) { reply("ERR NODATA"); return; }
     uint16_t measured = batteryMv();
-    if (measured < 1000) { reply("ERR NODATA"); return; }   // divider not connected
-    uint32_t newK = (uint32_t)batK * (uint32_t)mv / measured;
+    if (measured < 1000) { reply("ERR NODATA"); return; }   // battery side not connected
+    uint32_t newK = ((uint32_t)batK * (uint32_t)mv + measured / 2) / measured;
     if (!batKInRange(newK)) {
-      reply("ERR RANGE");                // >25 % off nominal: wiring/divider problem, not calibration
+      reply("ERR RANGE");                // wiring or multimeter problem, see batKInRange()
       return;
     }
     batK = (uint16_t)newK;
@@ -516,7 +570,7 @@ static void handleBattery(char *p) {
     return;
   }
 
-  if (parseWord(p, "RST")) {             // B RST : back to nominal (computed from R1/R2/VREFINT)
+  if (parseWord(p, "RST")) {             // B RST : back to nominal
     if (!atEnd(p)) { reply("ERR ARGS"); return; }
     batK = BAT_K_NOMINAL;
     batValid = false;
@@ -534,6 +588,14 @@ static void handleBattery(char *p) {
   }
 
   reply("ERR ARGS");
+}
+
+static void sendCurrent() {              // I -> CUR <filtered_mA> <last_block_mA> <over>
+  if (!batValid) { reply("ERR NODATA"); return; }
+  Serial.print("CUR ");
+  Serial.print((long)batteryMa()); Serial.print(' ');
+  Serial.print((long)curLastBlockMa); Serial.print(' ');
+  Serial.println(curOver ? 1 : 0);
 }
 
 static void touchHost() {
@@ -702,6 +764,12 @@ static void handleLine(char *line) {
       handleBattery(p);
       return;
 
+    case 'I':  // battery current
+      if (!atEnd(p)) { reply("ERR ARGS"); return; }
+      touchHost();
+      sendCurrent();
+      return;
+
     case 'W':  // save settings: W | W RST
       touchHost();
       handleSave(p);
@@ -793,11 +861,22 @@ static void drawStatus() {
     fs = failsafe;
     sinceCmd = tickCount - lastCmdTick;
   }
-  char s[24];
+  char s[32];
 
   oled.clearBuffer();
   oled.setFont(u8g2_font_6x10_tf);
-  oled.drawStr(0, 8, "tank_fw " FW_VERSION);
+  // Top left: firmware version for the first seconds, then battery current and power
+  if (batValid && millis() > OLED_VERSION_MS) {
+    int32_t ma = batteryMa();
+    unsigned long mag = ma < 0 ? -ma : ma;
+    unsigned long ca = (mag + 5) / 10;                         // centiamps, rounded
+    unsigned long w = (mag * batteryMv() / 1000 + 500) / 1000;
+    snprintf(s, sizeof(s), "%s%lu.%02luA%s%luW", ma < 0 ? "-" : "", ca / 100, ca % 100,
+             curOver ? "! " : " ", w);                         // ! = above the measuring range
+  } else {
+    snprintf(s, sizeof(s), "tank_fw " FW_VERSION);
+  }
+  oled.drawStr(0, 8, s);
   const char *link = fs ? "FAILSAFE" : (sinceCmd < LINK_TIMEOUT_MS ? "LINK" : "NO HOST");
   oled.drawStr(128 - oled.getStrWidth(link), 8, link);
   oled.drawHLine(0, 10, 128);
@@ -885,7 +964,7 @@ void setup() {
   loadSettings();                      // FRAM record, or defaults
   batK = stored.batK;
   applyMotionSettings();
-  setupAdc();
+  inaBegin();
   setupControlTick();
 
   // Enable both half-bridges; with 0% duty both low-sides are on -> motors braked
@@ -897,6 +976,7 @@ void setup() {
   touchHost();
   sendBoot();
   if (!framPresent) reply("EV NOFRAM");
+  if (!inaPresent) reply("EV NOINA");
 }
 
 void loop() {

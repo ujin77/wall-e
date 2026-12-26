@@ -99,6 +99,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec("B RST", "Скинути калібровку", "OK"),
     CommandSpec("B SCL", "Коефіцієнт калібровки", "BSCL <scale> <nominal>"),
+    CommandSpec("I", "Струм батареї", "CUR <mA> <block_mA> <over>"),
     CommandSpec("W", "Зберегти A/D/T у FRAM", "OK"),
     CommandSpec("W RST", "A/D/T типові + зберегти", "OK"),
     CommandSpec("F", "Стан FRAM", "FRAM <present> <valid>"),
@@ -234,6 +235,12 @@ def self_test(send: Send) -> Iterator[CheckResult]:
         lambda r: parse_fields(r, "BAT", 2) is not None or r == "ERR NODATA",
     )
     yield _run(send, "B SCL", "BSCL ×2", lambda r: parse_fields(r, "BSCL", 2) is not None)
+    yield _run(
+        send,
+        "I",
+        "CUR ×3 або ERR NODATA",
+        lambda r: parse_fields(r, "CUR", 3) is not None or r == "ERR NODATA",
+    )
     yield _run(send, "F", "FRAM ×2", lambda r: parse_fields(r, "FRAM", 2) is not None)
     yield _run(send, "M 0 0", "OK", lambda r: r == "OK")
     yield _run(send, "S", "OK", lambda r: r == "OK")

@@ -127,6 +127,8 @@ class Firmware:
             return f"ST {left} {right} {left} {right} 0"
         elif parts[0] == "B":
             return "BAT 13200 13190"
+        elif parts[0] == "I":
+            return "CUR 1840 1905 0"
         return {"V": "VER tank_fw 0.4.0", "P": "PONG"}.get(line, "OK")
 
     def emit(self, line: str) -> None:

@@ -13,7 +13,7 @@ from robot_pi.tank import Tank, TankError
 
 def test_catalog_covers_protocol():
     letters = {c.template.split()[0] for c in COMMANDS}
-    assert letters == set("MSXADTQCBWFPV")
+    assert letters == set("MSXADTQCBIWFPV")
     assert {c.template for c in COMMANDS if c.template.startswith("B")} == {
         "B",
         "B CAL {}",
@@ -71,7 +71,7 @@ def test_self_test_passes_against_simulator():
     failed = [r for r in results if not r.ok]
     assert not failed, failed
     sent = {r.command for r in results}
-    assert {"P", "V", "Q", "C", "B", "B SCL", "F", "S", "X", "Z", "M 2000 0"} <= sent
+    assert {"P", "V", "Q", "C", "B", "B SCL", "I", "F", "S", "X", "Z", "M 2000 0"} <= sent
     assert any(r.reply == "ERR LEN" for r in results)
 
 
