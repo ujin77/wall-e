@@ -21,7 +21,7 @@
   * `<topic>/telemetry` → «Telemetry: raw JSON» (зберігається 1 год), з нього залежні елементи
     по полях JSON;
   * `<topic>/status` → «Bridge status» (`online` / `offline`, retained, last will);
-  * `<topic>/event` → «Firmware events» (`EV BOOT …`, `EV FAILSAFE`, `EV NOFRAM`).
+  * `<topic>/event` → «Firmware events» (`EV BOOT …`, `EV FAILSAFE`, `EV NOFRAM`, `EV NOINA`).
 * Поле зі значенням `null` (контролер не опитаний, немає Wi-Fi, немає заміру батареї) не
   записується, а не ламає елемент.
 * Незмінні значення відкидаються, але раз на хвилину пишуться все одно (`Discard unchanged with
@@ -60,6 +60,7 @@
 | No telemetry for … | немає `telemetry` довше `{$WALLE.TELEMETRY.NODATA}` = 60s | Average, залежить від «offline» |
 | Controller does not answer | `mcu_online` = 0 весь `{$WALLE.MCU.OFFLINE.PERIOD}` = 2m | High, залежить від «No telemetry» |
 | Battery low / critically low | напруга весь `{$WALLE.BAT.PERIOD}` = 2m нижче `{$WALLE.BAT.LOW}` = 12.0 / `{$WALLE.BAT.CRIT}` = 11.2 В | Warning / High |
+| Battery current is over the measuring range | `battery_over_range` = true за останні 2 хв: струм вищий за межу INA226 (8.19 А із шунтом R010) | Warning |
 | Pi temperature is high / overheating | температура 5 хв вище `{$WALLE.PI.TEMP.WARN}` = 75 / `{$WALLE.PI.TEMP.CRIT}` = 80 °C | Warning / High |
 | Pi under-voltage | `pi_undervoltage` = true зараз | Average |
 | Pi had under-voltage since boot | `pi_undervoltage_seen` (до перезавантаження, закривається вручну) | Info |
@@ -71,6 +72,7 @@
 | Pi has been restarted | uptime < 10 хв | Info |
 | Controller restarted | подія `EV BOOT` за останні 10 хв | Info |
 | FRAM not found | подія `EV NOFRAM` за останні 10 хв | Warning |
+| INA226 not found | подія `EV NOINA` за останні 10 хв: напруга і струм не міряються | Warning |
 | Failsafe stop while a client was connected | подія `EV FAILSAFE` за останню хвилину, коли клієнт підключений | Warning |
 
 Нюанси:
@@ -94,7 +96,7 @@
 ## Дашборд
 
 **Wall-e → Overview**: стан мосту й контролера, батарея, температура Pi, Wi-Fi, uptime;
-графіки батареї, швидкостей моторів, температури й частоти CPU, CPU й load, пам'яті й диска,
+графіки батареї (напруга і струм), швидкостей моторів, температури й частоти CPU, CPU й load, пам'яті й диска,
 Wi-Fi; журнал подій прошивки. Відкривається з вузла: *Monitoring → Hosts → Dashboards*.
 Ті самі графіки є і класичними графіками шаблону (*Monitoring → Hosts → Graphs*).
 
