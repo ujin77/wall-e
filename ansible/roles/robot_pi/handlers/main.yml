@@ -24,6 +24,14 @@
   become: true
   when: robot_bridge_enabled
 
+- name: Restart wall-e camera
+  ansible.builtin.systemd:
+    name: wall-e-camera
+    state: restarted
+    daemon_reload: true
+  become: true
+  when: robot_camera_enabled
+
 - name: Reload systemd
   ansible.builtin.systemd:
     daemon_reload: true

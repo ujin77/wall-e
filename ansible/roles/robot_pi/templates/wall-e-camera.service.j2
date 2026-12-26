@@ -1,0 +1,17 @@
+# {{ ansible_managed }}
+[Unit]
+Description=wall_e camera stream (MJPEG over HTTP)
+After=network.target
+
+[Service]
+User={{ robot_user }}
+SupplementaryGroups=video
+ExecStart={{ robot_venv }}/bin/robot-tank-camera --host {{ robot_camera_host }} --port {{ robot_camera_port }} --width {{ robot_camera_width }} --height {{ robot_camera_height }} --fps {{ robot_camera_fps }} --quality {{ robot_camera_quality }} --rotate {{ robot_camera_rotate }}{% if robot_camera_extra %} "--extra={{ robot_camera_extra }}"{% endif %}
+
+Restart=always
+RestartSec=2
+# Driving comes first: the bridge gets the CPU before the video
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
