@@ -1,6 +1,7 @@
 """Smoke test of the Qt window against the simulator (offscreen)."""
 
 import os
+import threading
 import time
 
 import pytest
@@ -113,3 +114,57 @@ def test_network_ports_listed_and_remembered(app, tmp_path):
         assert "останнє" in win.port_combo.itemText(idx)
     finally:
         win.close()
+
+
+def test_video_tab(app, tmp_path):
+    import sys
+
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QColor, QImage
+
+    from robot_pi.camera import Camera, CameraServer
+
+    img = QImage(64, 48, QImage.Format.Format_RGB32)
+    img.fill(QColor("red"))
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    assert img.save(buf, "JPG")
+    jpg = tmp_path / "frame.jpg"
+    jpg.write_bytes(bytes(buf.data()))
+    code = (
+        "import sys, time\n"
+        "data = open(sys.argv[1], 'rb').read()\n"
+        "while True:\n"
+        "    sys.stdout.buffer.write(data); sys.stdout.buffer.flush(); time.sleep(0.02)\n"
+    )
+    camera = Camera([sys.executable, "-c", code, str(jpg)], linger=0)
+    server = CameraServer(camera, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    settings = QtCore.QSettings(str(tmp_path / "gui.ini"), QtCore.QSettings.Format.IniFormat)
+    win = MainWindow(settings=settings)
+    video = win.video
+    try:
+        assert "Підключіть" in video.view.message
+        video.tank_connected(SIM_PORT)  # no host to guess the camera's address from
+        assert "адресу" in video.view.message
+        video.address_edit.setText(f"127.0.0.1:{server.server_address[1]}")
+        video._address_edited()
+        assert settings.value("video_address")
+        assert spin(app, lambda: not video.view.image.isNull(), timeout=10)
+        assert video.view.image.width() == 64 and video.view.message == ""
+        assert spin(app, lambda: "64×48" in video.info_label.text())
+
+        video._last_frame -= 5  # a frozen picture must not look live
+        video.link.on_frame = lambda: None
+        video._last_frame -= 5
+        video._tick()
+        assert "застигло" in video.view.message and video.view.alarm
+
+        video.enable_check.setChecked(False)
+        assert video.view.image.isNull() and "вимкнено" in video.view.message
+        assert spin(app, lambda: not camera.running)
+    finally:
+        win.close()
+        server.shutdown()
+        camera.close()
+        server.server_close()

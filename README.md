@@ -9,10 +9,11 @@ Raspberry Pi — «мозок», зв'язок з Pi по UART (USART1 Blue Pill
 |---|---|
 | `stm32f103/` | прошивка Blue Pill (PWM 20 кГц, OLED): PlatformIO/CLion або Arduino IDE, див. README там |
 | `test/stm32_oled_test/` | тест плати STM32 + OLED |
-| `pi/` | Python-пакет `robot_pi`: клієнт протоколу, CLI `robot-tank`, мережевий міст `robot-tank-bridge`, десктопний GUI `wall-e-gui` |
+| `pi/` | Python-пакет `robot_pi`: клієнт протоколу, CLI `robot-tank`, мережевий міст `robot-tank-bridge`, відео з камери `robot-tank-camera`, десктопний GUI `wall-e-gui` |
 | `docs/protocol.md` | протокол контролер ↔ Pi, калібрування |
 | `docs/network.md` | керування з Mac через Wi-Fi: міст на Pi, mDNS, безпека |
-| `ansible/` | підготовка Pi: пакети, UART, udev `/dev/ttyTank`, venv з `robot_pi`, сервіс мосту `wall-e-bridge` |
+| `docs/camera.md` | камера Raspberry Pi: підключення, живе відео в GUI, налаштування |
+| `ansible/` | підготовка Pi: пакети, UART, udev `/dev/ttyTank`, venv з `robot_pi`, сервіси мосту `wall-e-bridge` і камери `wall-e-camera` |
 | `.github/workflows/ci.yml` | збірка прошивки, ruff + pytest, тест GUI на macOS, syntax-check Ansible |
 
 ## Швидкий старт
@@ -48,6 +49,8 @@ wall-e-gui            # або: python -m robot_pi.gui
 * Керування: джойстик мишею, клавіші W/A/S/D або стрілки (з будь-якою розкладкою), вкладка «Гусениці»
   з окремими повзунками; «Макс. швидкість» обмежує все. `Esc` — `S`, пробіл — `X`.
   Поки рух ненульовий, `M` повторюється кожні 150 мс як keepalive; при втраті фокусу вікна танк зупиняється.
+* «Відео» — живе зображення з камери танка (сервіс `wall-e-camera` на Pi), вмикається саме після підключення через Wi-Fi.
+  Деталі — [`docs/camera.md`](docs/camera.md).
 * «Команди протоколу» — кожна команда з `docs/protocol.md` з полями аргументів і відповіддю;
   внизу журнал обміну і поле для довільного рядка (з історією ↑/↓, без локальної перевірки довжини — видно `ERR LEN`).
 * «Самоперевірка» проганяє всі команди та коди помилок, не рушаючи танк і не змінюючи налаштувань
@@ -64,7 +67,7 @@ ansible-playbook site.yml
 
 Після цього контролер доступний як `/dev/ttyTank`, а CLI — у `~/.venvs/robotank/bin/robot-tank`.
 Роль також ставить і запускає міст `wall-e-bridge` (TCP 5555) з mDNS-оголошенням для GUI;
-вимкнути — `robot_bridge_enabled: false`. Міст може публікувати телеметрію (статус і батарея, раз на секунду)
+вимкнути — `robot_bridge_enabled: false`. Так само ставиться відео з камери `wall-e-camera` (HTTP 5556), вимкнути — `robot_camera_enabled: false`. Міст може публікувати телеметрію (статус і батарея, раз на секунду)
 на MQTT-брокер: `robot_mqtt_enabled: true` + `robot_mqtt_host`, див. [`docs/network.md`](docs/network.md#mqtt-телеметрія). Плейбук можна запускати й на самій Pi (`connection: local`).
 
 Зв'язок з контролером — змінна `robot_uart`:
