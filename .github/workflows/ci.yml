@@ -21,9 +21,10 @@ jobs:
       - run: ruff format --check .
       - run: pytest -q
 
-  gui-macos:
-    name: desktop GUI (macOS)
-    runs-on: macos-latest
+  # The same tests on macOS: gui-macos.yml, started by hand
+  gui:
+    name: desktop GUI (Linux)
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: pi
@@ -34,7 +35,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: Install Qt system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
       - run: pip install -e ".[dev,gui]"
+      # The GUI tests skip themselves when Qt cannot be imported; fail here instead
+      - run: python -c "import PySide6.QtWidgets, PySide6.QtTest"
       - run: pytest -q
 
   # Same builds as CLion / `pio run` (host over USART1, no USB)

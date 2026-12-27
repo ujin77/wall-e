@@ -1,0 +1,24 @@
+name: GUI on macOS
+
+# By hand only: hosted macOS runners can stay queued until the job is cancelled.
+# The same tests run on Linux in ci.yml for every pull request.
+on:
+  workflow_dispatch:
+
+jobs:
+  gui-macos:
+    name: desktop GUI (macOS)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: pi
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev,gui]"
+      - run: python -c "import PySide6.QtWidgets, PySide6.QtTest"
+      - run: pytest -q
