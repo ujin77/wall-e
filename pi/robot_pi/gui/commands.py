@@ -92,7 +92,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "G",
         "Усі поточні значення разом",
-        "ALL <tgtL> <tgtR> <curL> <curR> <failsafe> <mV> <mA> <over> <soc> <deg> <cal> <uptime>",
+        "ALL <tgtL> <tgtR> <curL> <curR> <failsafe> <mV> <mA> <over> <soc> <deg> <ofs> <uptime>",
     ),
     CommandSpec("C", "Конфігурація", "CFG <accel> <decel> <min> <max> <timeout>"),
     CommandSpec("B", "Напруга батареї", "BAT <mV> <block_mV>"),
@@ -113,16 +113,14 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec("B FULL", "Батарея щойно повністю заряджена", "OK"),
     CommandSpec("I", "Струм батареї", "CUR <mA> <block_mA> <over>"),
-    CommandSpec("H", "Компас: курс", "HDG <deg> <cal> <chip>"),
+    CommandSpec("H", "Компас: курс", "HDG <deg> <ofs> <chip>"),
     CommandSpec("H RAW", "Компас: сирі покази", "RAW <x> <y> <z> <chip> <restarts>"),
-    CommandSpec("H CAL", "Калібровка компаса: 30 с крутитися праворуч", "OK"),
     CommandSpec(
-        "H SET {}",
-        "Задати поточний курс (магнітний)",
+        "H OFS {}",
+        "Поправка курсу, + за годинниковою",
         "OK",
-        (Arg("deg", 0, 359, 0, "°"),),
+        (Arg("deg", -359, 359, 0, "°"),),
     ),
-    CommandSpec("H RST", "Скинути калібровку компаса", "OK"),
     CommandSpec("W", "Зберегти A/D/T у FRAM", "OK"),
     CommandSpec("W RST", "A/D/T типові + зберегти", "OK"),
     CommandSpec("F", "Стан FRAM", "FRAM <present> <valid>"),
@@ -236,7 +234,7 @@ def self_test(send: Send) -> Iterator[CheckResult]:
     """Exercise every command without moving the tank or changing its settings.
 
     Setters (A, D, T) are sent with the values read back from C, so the
-    configuration is unchanged. B CAL / B RST / B CAP / B FULL / H CAL / H SET / H RST / W are
+    configuration is unchanged. B CAL / B RST / B CAP / B FULL / H OFS / W are
     skipped: they write FRAM.
     """
     yield _run(send, "P", "PONG", lambda r: r == "PONG")
