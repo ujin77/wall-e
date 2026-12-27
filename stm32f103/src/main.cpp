@@ -44,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.9.2"
+#define FW_VERSION "0.9.3"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -709,19 +709,22 @@ static void pollCharge() {
 // ---------------------------------------------------------------------------
 // Compass on I2C1, polled from loop()
 // ---------------------------------------------------------------------------
-// Modules marked HMC5883L are often fitted with a QMC5883L or QMC5883P: other address, registers
-// and byte order. The chip is found by address and ID.
+// Modules marked HMC5883L are often fitted with a QMC5883L, QMC5883P or VCM5883L: other address,
+// registers and byte order. The chip is found by address and ID.
 //
 // The module lies flat, chip up. With the X arrow forward (Y left) clockwise turns move the field
 // vector counterclockwise, so heading = atan2(y, x). Any other direction of the arrow, as well as a
 // constant error, is corrected by one number: H OFS, degrees added to the measured angle.
 // No tilt compensation, and the distortion by the steel hull is not measured.
 
-enum MagChip : uint8_t { MAG_NONE = 0, MAG_HMC5883L = 1, MAG_QMC5883L = 2, MAG_QMC5883P = 3 };
+enum MagChip : uint8_t { MAG_NONE = 0, MAG_HMC5883L = 1, MAG_QMC5883L = 2, MAG_QMC5883P = 3,
+                         MAG_VCM5883L = 4 };
+
+static const uint8_t MAG_NO_STATUS = 0xFF;
 
 struct MagInfo {
   uint8_t  addr;
-  uint8_t  statusReg;    // bit 0 = data ready in all three chips
+  uint8_t  statusReg;    // bit 0 = data ready; MAG_NO_STATUS = the chip has none
   uint8_t  dataReg;
 };
 static const MagInfo MAG_INFO[] = {
@@ -729,6 +732,7 @@ static const MagInfo MAG_INFO[] = {
   {0x1E, 0x09, 0x03},     // HMC5883L, +-2.5 G
   {0x0D, 0x06, 0x00},     // QMC5883L, +-8 G
   {0x2C, 0x09, 0x01},     // QMC5883P, +-8 G
+  {0x0C, MAG_NO_STATUS, 0x00},   // VCM5883L, +-8 G
 };
 
 static const uint32_t MAG_MAGIC   = 0x43474D57;    // bytes "WMGC" in FRAM
@@ -790,6 +794,9 @@ static bool magConfigure(MagChip chip) {
     case MAG_QMC5883P:                                     // OSR 8 + 8, 50 Hz, +-8 G, set/reset on
       return i2cReadRegs(a, 0x00, id, 1) && id[0] == 0x80 &&
              magSoftReset(a, 0x0B) && i2cWriteReg(a, 0x29, 0x06) && i2cWriteReg(a, 0x0B, 0x08) && i2cWriteReg(a, 0x0A, 0xC7);
+    case MAG_VCM5883L:                                     // 200 Hz, +-8 G; standby first
+      return i2cReadRegs(a, 0x0C, id, 1) && id[0] == 0x82 &&
+             i2cWriteReg(a, 0x0A, 0x40) && i2cWriteReg(a, 0x0A, 0x41);
     default:
       return false;
   }
@@ -798,7 +805,7 @@ static bool magConfigure(MagChip chip) {
 static void magBegin() {
   magChip = MAG_NONE;
   magValid = false;
-  for (uint8_t c = MAG_HMC5883L; c <= MAG_QMC5883P; c++) {
+  for (uint8_t c = MAG_HMC5883L; c <= MAG_VCM5883L; c++) {
     if (magConfigure((MagChip)c)) { magChip = (MagChip)c; break; }
   }
   magPollMs = magDataMs = magChangeMs = millis();
@@ -807,8 +814,9 @@ static void magBegin() {
 // X, Y, Z. False = no new data, bus error or out of range.
 static bool magRead(int16_t *v) {
   const MagInfo &m = MAG_INFO[magChip];
-  uint8_t st, d[6];
-  if (!i2cReadRegs(m.addr, m.statusReg, &st, 1) || !(st & 0x01)) return false;
+  uint8_t st = 0x01, d[6];
+  if (m.statusReg != MAG_NO_STATUS && !i2cReadRegs(m.addr, m.statusReg, &st, 1)) return false;
+  if (!(st & 0x01)) return false;
   if (!i2cReadRegs(m.addr, m.dataReg, d, 6)) return false;
   if (magChip == MAG_HMC5883L) {                           // big endian, order X Z Y
     v[0] = (int16_t)((d[0] << 8) | d[1]);
@@ -817,6 +825,9 @@ static bool magRead(int16_t *v) {
     return v[0] != -4096 && v[1] != -4096;                 // -4096 = overflow; Z is not used
   }
   for (uint8_t i = 0; i < 3; i++) v[i] = (int16_t)((d[2 * i + 1] << 8) | d[2 * i]);   // little endian, X Y Z
+  if (magChip == MAG_VCM5883L) {                           // no overflow flag, the values saturate
+    return abs((int)v[0]) < 32767 && abs((int)v[1]) < 32767;
+  }
   return !(st & 0x02);                                     // overflow flag
 }
 
@@ -906,6 +917,7 @@ static const I2cId I2C_IDS[] = {
   {0x1E, 0x0A, 3},                     // HMC5883L: 483433
   {0x0D, 0x0D, 1},                     // QMC5883L: FF
   {0x2C, 0x00, 1},                     // QMC5883P: 80
+  {0x0C, 0x0C, 1},                     // VCM5883L: 82
 };
 static const uint8_t I2C_ID_COUNT = sizeof(I2C_IDS) / sizeof(I2C_IDS[0]);
 

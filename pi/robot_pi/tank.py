@@ -92,7 +92,7 @@ class Heading:
 
     deg: int  # clockwise from magnetic north, 0..359
     offset: int  # correction included in deg, see set_heading_offset()
-    chip: int  # 1 = HMC5883L, 2 = QMC5883L, 3 = QMC5883P
+    chip: int  # 1 = HMC5883L, 2 = QMC5883L, 3 = QMC5883P, 4 = VCM5883L
 
 
 @dataclass(frozen=True)
