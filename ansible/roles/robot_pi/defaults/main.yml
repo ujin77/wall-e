@@ -43,6 +43,20 @@ robot_bridge_port: 5555
 robot_bridge_mdns: true
 robot_bridge_mdns_name: "wall-e (%h)"
 
+# Live video from the CSI camera: robot-tank-camera serves MJPEG over HTTP for the GUI's video tab
+# or a browser (http://<pi>:<robot_camera_port>/). The camera is on only while somebody watches.
+# No authentication: anyone on the LAN who reaches the port sees the picture.
+# false stops, disables and removes the service.
+robot_camera_enabled: true
+robot_camera_host: 0.0.0.0
+robot_camera_port: 5556          # the GUI expects 5556 unless an address is typed in
+robot_camera_width: 640
+robot_camera_height: 480
+robot_camera_fps: 25
+robot_camera_quality: 60         # JPEG quality 1..100
+robot_camera_rotate: 0           # 180 if the camera is mounted upside down
+robot_camera_extra: ""           # more rpicam-vid options, e.g. "--awb indoor --ev 0.5"
+
 # MQTT telemetry from the bridge: status (Q) and battery (B) once per robot_mqtt_interval seconds
 # as JSON on <robot_mqtt_topic>/telemetry, firmware events on .../event, online/offline on .../status.
 # Needs robot_bridge_enabled. The bridge then keeps /dev/<robot_tank_symlink> open all the time:

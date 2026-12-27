@@ -1,0 +1,57 @@
+---
+# robot-tank-camera: the CSI camera as MJPEG over HTTP. Toggle: robot_camera_enabled.
+
+- name: Look for rpicam-vid (rpicam-apps on the desktop image, -lite on Lite)
+  ansible.builtin.stat:
+    path: /usr/bin/rpicam-vid
+  register: robot_rpicam_vid
+  when: robot_camera_enabled
+
+- name: Install the camera programs
+  ansible.builtin.apt:
+    name: rpicam-apps-lite
+    state: present
+  become: true
+  when: robot_camera_enabled and not robot_rpicam_vid.stat.exists
+
+- name: Camera systemd unit
+  ansible.builtin.template:
+    src: wall-e-camera.service.j2
+    dest: /etc/systemd/system/wall-e-camera.service
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify: Restart wall-e camera
+  when: robot_camera_enabled
+
+- name: Enable and start the camera service
+  ansible.builtin.systemd:
+    name: wall-e-camera
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+  when: robot_camera_enabled
+
+- name: Check for an installed camera unit
+  ansible.builtin.stat:
+    path: /etc/systemd/system/wall-e-camera.service
+  register: robot_camera_unit
+  when: not robot_camera_enabled
+
+- name: Stop and disable the camera service
+  ansible.builtin.systemd:
+    name: wall-e-camera
+    enabled: false
+    state: stopped
+  become: true
+  when: not robot_camera_enabled and robot_camera_unit.stat.exists
+
+- name: Remove the camera unit
+  ansible.builtin.file:
+    path: /etc/systemd/system/wall-e-camera.service
+    state: absent
+  become: true
+  notify: Reload systemd
+  when: not robot_camera_enabled

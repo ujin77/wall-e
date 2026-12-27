@@ -48,6 +48,7 @@ from .commands import (
 from .discovery import Discovery
 from .link import TankLink
 from .sim import SIM_PORT
+from .video_panel import VideoPanel
 
 APP_NAME = "wall_e"
 BAUDS = (115200, 57600, 38400, 19200, 9600)
@@ -399,6 +400,8 @@ class MainWindow(QMainWindow):
     def _build_right_panel(self) -> QWidget:
         split = QSplitter(Qt.Orientation.Vertical)
         tabs = QTabWidget()
+        self.video = VideoPanel(self.settings)
+        tabs.addTab(self.video, "Відео")
         tabs.addTab(self._build_commands_tab(), "Команди протоколу")
         tabs.addTab(self._build_selftest_tab(), "Самоперевірка")
         split.addWidget(tabs)
@@ -428,7 +431,7 @@ class MainWindow(QMainWindow):
         raw.addWidget(self.raw_btn)
         ll.addLayout(raw)
         split.addWidget(logw)
-        split.setSizes([430, 330])
+        split.setSizes([520, 240])
         return split
 
     def _build_commands_tab(self) -> QWidget:
@@ -601,6 +604,7 @@ class MainWindow(QMainWindow):
         elif state == "connected":
             self._set_connected(True)
             self._remember_port(self._connecting_port)
+            self.video.tank_connected(self._connecting_port)
             self.conn_label.setText(f"Підключено, tank_fw {detail}")
             self.conn_label.setStyleSheet(f"color: {GREEN};")
         else:
@@ -637,6 +641,7 @@ class MainWindow(QMainWindow):
         ]:
             w.setEnabled(on)
         if not on:
+            self.video.tank_disconnected()
             self._keys.clear()
             self._joy = (0.0, 0.0)
             self.pad.show_position(0, 0)
@@ -867,6 +872,7 @@ class MainWindow(QMainWindow):
     # ---- lifecycle --------------------------------------------------------
 
     def closeEvent(self, ev) -> None:  # noqa: N802
+        self.video.tank_disconnected()
         if self.link.running:
             self.link.stop()
             self.link.disconnect(wait=1.5)
