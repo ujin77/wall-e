@@ -3,7 +3,7 @@
 // Drivers: 2x BTS7960 (IBT-2), motors: 2x GB37-3540 (no encoders)
 // Host   : Raspberry Pi over USART1 (PA9 TX, PA10 RX), 115200 8N1,
 //          line-based ASCII protocol (see docs/protocol.md). The board's USB is not used.
-// Display: SSD1306 128x64 I2C status screen (optional, auto-detected)
+// Display: SH1107 128x128 1.5" I2C status screen, GME128128-01-IIC (optional, auto-detected)
 // Battery: INA226 I2C voltage + current monitor (addr 0x40) on the same bus
 // Storage: MB85RC256V I2C FRAM (32 KB, addr 0x50) on the same bus: calibration + settings
 //
@@ -41,7 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.5.0"
+#define FW_VERSION "0.6.0"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -102,7 +102,7 @@ static const uint16_t FRAM_REC_ADDR = 0x0000;
 
 // OLED
 static const uint32_t OLED_FRAME_MS = 200;        // new frame every 200 ms, sent one row per loop pass
-static const uint32_t OLED_VERSION_MS = 3000;     // show the firmware version this long after power-up
+static const uint8_t  OLED_CONTRAST = 128;        // 0..255, SH1107 power-up default (U8g2 sets a dim 47)
 static const uint32_t LINK_TIMEOUT_MS = 1000;     // "LINK" on screen if the host spoke within this time
 
 // The host link is USART1. With USB CDC enabled the core maps Serial to the USB port instead.
@@ -503,7 +503,7 @@ static void setupI2c() {
   Wire.setSCL(I2C_SCL_PIN);
   Wire.setSDA(I2C_SDA_PIN);
   Wire.begin();
-  Wire.setClock(400000);               // FRAM: up to 1 MHz, SSD1306 and INA226: 400 kHz
+  Wire.setClock(400000);               // FRAM: up to 1 MHz, SH1107 and INA226: 400 kHz
 }
 
 // ---------------------------------------------------------------------------
@@ -821,9 +821,12 @@ static void pollSerial() {
 // OLED status screen
 // ---------------------------------------------------------------------------
 
-static U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+// The SEEED variant has column offset 0, which the GME128128 panel needs. The plain
+// U8G2_SH1107_128X128 starts at column 96 and shows the picture shifted sideways.
+static U8G2_SH1107_SEEED_128X128_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+static const uint8_t OLED_ROWS = 16;   // 8-pixel tile rows
 static bool    oledPresent;
-static uint8_t oledRow = 8;            // next tile row to send, 8 = frame complete
+static uint8_t oledRow = OLED_ROWS;    // next tile row to send, OLED_ROWS = frame complete
 static uint32_t oledFrameMs;
 
 // I2C is already up (setupI2c())
@@ -836,20 +839,29 @@ static void setupOled() {
   oled.setI2CAddress(addr << 1);       // U8g2 expects the 8-bit address
   oled.setBusClock(400000);
   oled.begin();
+  oled.setContrast(OLED_CONTRAST);
   oledPresent = true;
 }
 
-// Horizontal speed bar: filled from the center for the current speed, tick for the target
-static void drawBar(int y, const char *label, int cur, int tgt) {
-  const int x0 = 9, w = 119, h = 9, cx = x0 + w / 2, half = w / 2 - 1;
-  oled.drawStr(0, y + 8, label);
-  oled.drawFrame(x0, y, w, h);
+static void drawRight(int y, const char *str) {
+  oled.drawStr(128 - oled.getStrWidth(str), y, str);
+}
+
+// One track, 27 px high: label and current speed, below them a full-width bar filled from the
+// center for the current speed, with a marker above it for the target
+static void drawTrack(int y, const char *label, int cur, int tgt) {
+  const int w = 127, h = 10, cx = w / 2, half = w / 2 - 1, by = y + 14;
+  char s[12];
+  oled.drawStr(0, y + 9, label);
+  snprintf(s, sizeof(s), "%+d", cur);
+  drawRight(y + 9, s);
+  oled.drawFrame(0, by, w, h);
   int len = cur * half / SPEED_MAX;
-  if (len > 0)      oled.drawBox(cx, y + 2, len, h - 4);
-  else if (len < 0) oled.drawBox(cx + len, y + 2, -len, h - 4);
-  oled.drawVLine(cx, y - 1, h + 2);                          // zero mark
+  if (len > 0)      oled.drawBox(cx, by + 2, len, h - 4);
+  else if (len < 0) oled.drawBox(cx + len, by + 2, -len, h - 4);
+  oled.drawVLine(cx, by - 1, h + 2);                         // zero mark
   int tx = cx + tgt * half / SPEED_MAX;
-  oled.drawBox(tx - 1, y - 3, 3, 3);                         // target marker above the bar
+  oled.drawBox(tx - 1, by - 3, 3, 3);                        // target marker above the bar
 }
 
 static void drawStatus() {
@@ -861,53 +873,54 @@ static void drawStatus() {
     fs = failsafe;
     sinceCmd = tickCount - lastCmdTick;
   }
-  char s[32];
+  char s[16];
 
   oled.clearBuffer();
   oled.setFont(u8g2_font_6x10_tf);
-  // Top left: firmware version for the first seconds, then battery current and power
-  if (batValid && millis() > OLED_VERSION_MS) {
+  oled.drawStr(0, 8, "fw " FW_VERSION);
+  drawRight(8, fs ? "FAILSAFE" : (sinceCmd < LINK_TIMEOUT_MS ? "LINK" : "NO HOST"));
+  oled.drawHLine(0, 11, 128);
+
+  // Battery voltage, big
+  if (batValid) {
+    unsigned cv = (batteryMv() + 5) / 10;                      // centivolts, rounded
+    snprintf(s, sizeof(s), "%u.%02u", cv / 100, cv % 100);
+  } else {
+    snprintf(s, sizeof(s), "--.--");
+  }
+  oled.setFont(u8g2_font_logisoso28_tn);
+  oled.drawStr(0, 44, s);
+  int x = oled.getStrWidth(s) + 4;
+  oled.setFont(u8g2_font_logisoso16_tr);
+  oled.drawStr(x, 44, "V");
+
+  // Battery current and power
+  if (batValid) {
     int32_t ma = batteryMa();
     unsigned long mag = ma < 0 ? -ma : ma;
     unsigned long ca = (mag + 5) / 10;                         // centiamps, rounded
     unsigned long w = (mag * batteryMv() / 1000 + 500) / 1000;
-    snprintf(s, sizeof(s), "%s%lu.%02luA%s%luW", ma < 0 ? "-" : "", ca / 100, ca % 100,
-             curOver ? "! " : " ", w);                         // ! = above the measuring range
+    snprintf(s, sizeof(s), "%s%lu.%02luA%s", ma < 0 ? "-" : "", ca / 100, ca % 100,
+             curOver ? "!" : "");                              // ! = above the measuring range
+    oled.drawStr(0, 66, s);
+    snprintf(s, sizeof(s), "%luW", w);
+    drawRight(66, s);
   } else {
-    snprintf(s, sizeof(s), "tank_fw " FW_VERSION);
+    oled.drawStr(0, 66, "--.--A");
   }
-  oled.drawStr(0, 8, s);
-  const char *link = fs ? "FAILSAFE" : (sinceCmd < LINK_TIMEOUT_MS ? "LINK" : "NO HOST");
-  oled.drawStr(128 - oled.getStrWidth(link), 8, link);
-  oled.drawHLine(0, 10, 128);
+  oled.drawHLine(0, 71, 128);
 
-  // Battery, big
-  oled.setFont(u8g2_font_logisoso16_tr);
-  if (batValid) {
-    unsigned cv = (batteryMv() + 5) / 10;   // centivolts, rounded
-    snprintf(s, sizeof(s), "%u.%02uV", cv / 100, cv % 100);
-  } else {
-    snprintf(s, sizeof(s), "--.--V");
-  }
-  oled.drawStr(0, 31, s);
-
-  // Current speeds, small, right of the voltage
   oled.setFont(u8g2_font_6x10_tf);
-  snprintf(s, sizeof(s), "L%+5d", (int)cl);
-  oled.drawStr(128 - oled.getStrWidth(s), 20, s);
-  snprintf(s, sizeof(s), "R%+5d", (int)cr);
-  oled.drawStr(128 - oled.getStrWidth(s), 31, s);
-
-  drawBar(39, "L", (int)cl, tl);
-  drawBar(54, "R", (int)cr, tr);
+  drawTrack(74, "L", (int)cl, tl);
+  drawTrack(101, "R", (int)cr, tr);
 }
 
 // Draw a frame every OLED_FRAME_MS, then send it one 8-pixel row per call (~3 ms each)
-// so loop() never blocks for the ~25 ms a full-frame transfer takes.
+// so loop() never blocks for the ~50 ms a full-frame transfer takes.
 static void pollOled() {
   if (!oledPresent) return;
   uint32_t now = millis();
-  if (oledRow >= 8) {
+  if (oledRow >= OLED_ROWS) {
     if (now - oledFrameMs < OLED_FRAME_MS) return;
     oledFrameMs = now;
     drawStatus();
