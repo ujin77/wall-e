@@ -245,7 +245,7 @@ events = item(
     history="30d",
     value_type="TEXT",
     description="<topic>/event: async lines of the firmware as is (EV BOOT tank_fw x.y.z, "
-    "EV FAILSAFE, EV NOFRAM).",
+    "EV FAILSAFE, EV NOFRAM, EV NOINA).",
     tags=[{"tag": "component", "value": "mcu"}],
 )
 
@@ -313,6 +313,38 @@ battery_block = dep(
     units="V",
     multiplier="0.001",
     description="Last unfiltered measurement block (B).",
+)
+battery_current = dep(
+    "Battery current",
+    "walle.battery.current",
+    "battery_ma",
+    "FLOAT",
+    component="battery",
+    units="A",
+    multiplier="0.001",
+    description="Filtered battery current (I), positive = discharge. Empty without the INA226 "
+    "or with firmware before 0.5.0.",
+)
+battery_current_block = dep(
+    "Battery current, last block",
+    "walle.battery.current.block",
+    "battery_block_ma",
+    "FLOAT",
+    component="battery",
+    units="A",
+    multiplier="0.001",
+    description="Last unfiltered current measurement (I).",
+)
+battery_over = dep(
+    "Battery current over range",
+    "walle.battery.current.over",
+    "battery_over_range",
+    "UNSIGNED",
+    component="battery",
+    valuemap="Wall-e: Yes/No",
+    bool_=True,
+    description="The current is at the limit of the INA226 range (8.19 A with the R010 shunt): "
+    "the real current is higher.",
 )
 pi_temp = dep(
     "Pi: CPU temperature", "walle.pi.cpu.temp", "pi_cpu_temp", "FLOAT", component="pi", units="°C"
@@ -450,6 +482,15 @@ trig(
     depends=[t_bat_crit],
     tags=[("scope", "capacity")],
 )
+trig(
+    battery_over,
+    "Wall-e: Battery current is over the measuring range",
+    f"max({ref(battery_over)},2m)=1",
+    "WARNING",
+    "The current reached the limit of the INA226 range within the last 2 minutes (8.19 A with "
+    "the R010 shunt): a stalled motor, a short, or the shunt is too large for this load.",
+    tags=[("scope", "performance")],
+)
 t_temp_crit = trig(
     pi_temp,
     "Wall-e: Pi is overheating (over {$WALLE.PI.TEMP.CRIT} °C)",
@@ -574,6 +615,15 @@ trig(
     "built-in defaults. Check the FRAM on the I2C bus.",
     tags=[("scope", "notice")],
 )
+trig(
+    events,
+    "Wall-e: INA226 not found, no battery readings",
+    f'find({ref(events)},10m,"like","EV NOINA")=1',
+    "WARNING",
+    "The firmware sent EV NOINA after boot: battery voltage and current are not measured, so the "
+    "battery triggers cannot fire. Check the INA226 on the I2C bus.",
+    tags=[("scope", "notice")],
+)
 # EV FAILSAFE comes also at rest with nobody connected (see the Failsafe item); it only
 # matters while a client is connected: then the link to the driver broke while driving.
 trig(
@@ -613,7 +663,10 @@ def graph(name: str, lines: list[tuple[dict, str]], **kw) -> dict:
     return g
 
 
-g_bat = graph("Wall-e: Battery voltage", [(battery, "L"), (battery_block, "L")])
+g_bat = graph(
+    "Wall-e: Battery voltage",
+    [(battery, "L"), (battery_block, "L"), (battery_current, "R")],
+)
 g_motors = graph(
     "Wall-e: Motor speeds",
     [

@@ -73,7 +73,7 @@ zabbix_export:
       delay: '0'
       history: 30d
       value_type: TEXT
-      description: '<topic>/event: async lines of the firmware as is (EV BOOT tank_fw x.y.z, EV FAILSAFE, EV NOFRAM).'
+      description: '<topic>/event: async lines of the firmware as is (EV BOOT tank_fw x.y.z, EV FAILSAFE, EV NOFRAM, EV NOINA).'
       tags:
       - tag: component
         value: mcu
@@ -96,6 +96,16 @@ zabbix_export:
         priority: WARNING
         description: 'The firmware sent EV NOFRAM after boot: battery calibration and A/D/T settings are the built-in defaults.
           Check the FRAM on the I2C bus.'
+        tags:
+        - tag: scope
+          value: notice
+      - uuid: 91e01ee998ed445183d08a6a71b4005f
+        expression: 'find(/Wall-e by MQTT/mqtt.get["{$WALLE.MQTT.BROKER}","{$WALLE.MQTT.TOPIC}/event","{$WALLE.MQTT.USER}","{$WALLE.MQTT.PASSWORD}"],10m,"like","EV
+          NOINA")=1'
+        name: 'Wall-e: INA226 not found, no battery readings'
+        priority: WARNING
+        description: 'The firmware sent EV NOINA after boot: battery voltage and current are not measured, so the battery
+          triggers cannot fire. Check the INA226 on the I2C bus.'
         tags:
         - tag: scope
           value: notice
@@ -377,6 +387,100 @@ zabbix_export:
       tags:
       - tag: component
         value: battery
+    - uuid: a888ef1e029347bb93f86c7621c49ce9
+      name: Battery current
+      key: walle.battery.current
+      type: DEPENDENT
+      delay: '0'
+      value_type: FLOAT
+      units: A
+      description: 'Filtered battery current (I), positive = discharge. Empty without the INA226 or with firmware before 0.5.0.'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.battery_ma
+        error_handler: DISCARD_VALUE
+      - type: NOT_MATCHES_REGEX
+        parameters:
+        - ^null$
+        error_handler: DISCARD_VALUE
+      - type: MULTIPLIER
+        parameters:
+        - '0.001'
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1m
+      master_item:
+        key: 'mqtt.get["{$WALLE.MQTT.BROKER}","{$WALLE.MQTT.TOPIC}/telemetry","{$WALLE.MQTT.USER}","{$WALLE.MQTT.PASSWORD}"]'
+      tags:
+      - tag: component
+        value: battery
+    - uuid: 736757d21f834ea7af456d4c6f41d6d2
+      name: 'Battery current, last block'
+      key: walle.battery.current.block
+      type: DEPENDENT
+      delay: '0'
+      value_type: FLOAT
+      units: A
+      description: Last unfiltered current measurement (I).
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.battery_block_ma
+        error_handler: DISCARD_VALUE
+      - type: NOT_MATCHES_REGEX
+        parameters:
+        - ^null$
+        error_handler: DISCARD_VALUE
+      - type: MULTIPLIER
+        parameters:
+        - '0.001'
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1m
+      master_item:
+        key: 'mqtt.get["{$WALLE.MQTT.BROKER}","{$WALLE.MQTT.TOPIC}/telemetry","{$WALLE.MQTT.USER}","{$WALLE.MQTT.PASSWORD}"]'
+      tags:
+      - tag: component
+        value: battery
+    - uuid: 843e01e999fe4dce82b2c14cf9e4531b
+      name: Battery current over range
+      key: walle.battery.current.over
+      type: DEPENDENT
+      delay: '0'
+      description: 'The current is at the limit of the INA226 range (8.19 A with the R010 shunt): the real current is higher.'
+      valuemap:
+        name: 'Wall-e: Yes/No'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.battery_over_range
+        error_handler: DISCARD_VALUE
+      - type: NOT_MATCHES_REGEX
+        parameters:
+        - ^null$
+        error_handler: DISCARD_VALUE
+      - type: BOOL_TO_DECIMAL
+        parameters:
+        - ''
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1m
+      master_item:
+        key: 'mqtt.get["{$WALLE.MQTT.BROKER}","{$WALLE.MQTT.TOPIC}/telemetry","{$WALLE.MQTT.USER}","{$WALLE.MQTT.PASSWORD}"]'
+      tags:
+      - tag: component
+        value: battery
+      triggers:
+      - uuid: 66b338dad4ba4e948d6200a5abde8b8b
+        expression: 'max(/Wall-e by MQTT/walle.battery.current.over,2m)=1'
+        name: 'Wall-e: Battery current is over the measuring range'
+        priority: WARNING
+        description: 'The current reached the limit of the INA226 range within the last 2 minutes (8.19 A with the R010 shunt):
+          a stalled motor, a short, or the shunt is too large for this load.'
+        tags:
+        - tag: scope
+          value: performance
     - uuid: b2fd862fb6104385b80a28379229948a
       name: 'Pi: CPU temperature'
       key: walle.pi.cpu.temp
@@ -1068,6 +1172,24 @@ zabbix_export:
             name: ds.1.missingdatafunc
             value: '3'
           - type: STRING
+            name: ds.2.items.0
+            value: Battery current
+          - type: STRING
+            name: ds.2.color
+            value: 2774A4
+          - type: INTEGER
+            name: ds.2.fill
+            value: '0'
+          - type: INTEGER
+            name: ds.2.width
+            value: '2'
+          - type: INTEGER
+            name: ds.2.missingdatafunc
+            value: '3'
+          - type: INTEGER
+            name: ds.2.axisy
+            value: '1'
+          - type: STRING
             name: reference
             value: WALEA
         - type: svggraph
@@ -1352,6 +1474,12 @@ zabbix_export:
       item:
         host: Wall-e by MQTT
         key: walle.battery.voltage.block
+    - sortorder: '2'
+      color: 2774A4
+      yaxisside: RIGHT
+      item:
+        host: Wall-e by MQTT
+        key: walle.battery.current
   - uuid: 7e346fa2b64245518264924aff4f745a
     name: 'Wall-e: Motor speeds'
     graph_items:
