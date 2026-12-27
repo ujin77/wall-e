@@ -13,12 +13,15 @@ from robot_pi.tank import Tank, TankError
 
 def test_catalog_covers_protocol():
     letters = {c.template.split()[0] for c in COMMANDS}
-    assert letters == set("MSXADTQCBIWFPVH")
+    assert letters == set("MSXADTQCBIWFPVHG")
     assert {c.template for c in COMMANDS if c.template.startswith("B")} == {
         "B",
         "B CAL {}",
         "B RST",
         "B SCL",
+        "B SOC",
+        "B CAP {}",
+        "B FULL",
     }
 
 
@@ -97,3 +100,11 @@ def test_simulator_fram_persists_settings():
     sim.fram_present = False
     with pytest.raises(TankError):
         tank.save_settings()
+
+
+def test_simulator_charge_and_snapshot():
+    tank = Tank(SimulatedTank(read_timeout=0.01))
+    assert tank.snapshot().charge_percent is None
+    tank.set_battery_capacity(10000)
+    tank.battery_full()
+    assert tank.charge().percent == tank.snapshot().charge_percent == 100
