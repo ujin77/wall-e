@@ -44,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.8.0"
+#define FW_VERSION "0.8.1"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -102,6 +102,10 @@ static const uint16_t BAT_K_NOMINAL    = 12500;
 // FRAM (MB85RC256V): 7-bit address 0x50 + A2..A0 straps. The settings record lives at FRAM_REC_ADDR.
 static const uint8_t  FRAM_I2C_ADDR = 0x50;
 static const uint16_t FRAM_REC_ADDR = 0x0000;
+
+// Below this there is no battery: a 4S LiFePO4 BMS cuts off earlier. When the board is powered from
+// the programmer alone, a few volts can leak to the battery line through the other modules.
+static const uint16_t BAT_PRESENT_MV   = 8000;
 
 // State of charge: ampere-hours counted with the INA226. LiFePO4 voltage is flat for most of the
 // discharge, so voltage only marks the two ends. Thresholds are for 4 cells.
@@ -595,7 +599,7 @@ static void chargeLoad() {
   ChargeCap cap;
   if (recordLoad(CHG_CAP_ADDR, CHG_CAP_MAGIC, cap) && cap.capMah <= (uint32_t)CHG_CAP_MAX) chgCapMah = cap.capMah;
   ChargeRest rest;
-  if (recordLoad(CHG_REST_ADDR, CHG_REST_MAGIC, rest)) chgRestMv = rest.mv;
+  if (recordLoad(CHG_REST_ADDR, CHG_REST_MAGIC, rest) && rest.mv >= BAT_PRESENT_MV) chgRestMv = rest.mv;
   for (uint8_t slot = 0; slot < 2; slot++) {
     ChargeCount c;
     if (!recordLoad(CHG_CNT_ADDR + slot * CHG_SLOT_SIZE, CHG_CNT_MAGIC, c)) continue;
@@ -640,11 +644,13 @@ static bool chargeSetCapacity(uint32_t mah) {
   return recordSave(CHG_CAP_ADDR, cap);
 }
 
+static bool batteryPresent() { return batValid && batteryMv() >= BAT_PRESENT_MV; }
+
 static int32_t chargeUsedMah() { return (int32_t)(chgUsedMams / (MAMS_PER_UAH * 1000)); }
 
-// 0..100, or -1 while the capacity or the starting point is unknown
+// 0..100, or -1 without a battery or while the capacity or the starting point is unknown
 static int chargePercent() {
-  if (!chgCapMah || !chgKnown) return -1;
+  if (!batteryPresent() || !chgCapMah || !chgKnown) return -1;
   int64_t cap = (int64_t)chgCapMah * 1000 * MAMS_PER_UAH;
   int64_t left = cap - chgUsedMams;
   if (left <= 0) return 0;
@@ -653,7 +659,10 @@ static int chargePercent() {
 
 // Call from loop() right after pollBattery()
 static void pollCharge() {
-  if (!batValid) { chgStarted = false; return; }
+  if (!batteryPresent()) {                                 // check the voltage again when it is back
+    chgStarted = chgRestDone = false;
+    return;
+  }
   uint32_t now = millis();
   if (!chgStarted) {
     chgStarted = true;
@@ -672,7 +681,7 @@ static void pollCharge() {
   if (ma < 0 || ma > CHG_LIGHT_MA) {
     chgLightMs = now;
   } else if (now - chgLightMs >= CHG_REST_MS) {
-    if (!chgRestDone) {                                    // once per power-up
+    if (!chgRestDone) {                                    // once per connected battery
       chgRestDone = true;
       if (mv >= CHG_REST_FULL_MV || (chgRestMv && mv >= CHG_RISE_FULL_MV && mv - chgRestMv >= CHG_RISE_MV)) {
         chargeSetFull();
@@ -1142,7 +1151,7 @@ static void sendAll() {
   int n = snprintf(s, sizeof(s), "ALL %d %d %d %d %d", tl, tr, (int)cl, (int)cr, fs ? 1 : 0);
   if (batValid) n += snprintf(s + n, sizeof(s) - n, " %u %ld %d", (unsigned)batteryMv(), (long)batteryMa(), curOver ? 1 : 0);
   else          n += snprintf(s + n, sizeof(s) - n, " - - -");
-  int soc = batValid ? chargePercent() : -1;
+  int soc = chargePercent();
   if (soc >= 0) n += snprintf(s + n, sizeof(s) - n, " %d", soc);
   else          n += snprintf(s + n, sizeof(s) - n, " -");
   if (magValid) n += snprintf(s + n, sizeof(s) - n, " %d %d", magHeading(), magCalValid() ? 1 : 0);
@@ -1473,7 +1482,7 @@ static void drawStatus() {
   oled.setFont(u8g2_font_6x10_tf);
 
   // State of charge: battery icon and percent
-  int soc = batValid ? chargePercent() : -1;
+  int soc = chargePercent();
   oled.drawFrame(33, 103, 33, 12);
   oled.drawBox(66, 106, 2, 6);
   int fill = soc > 0 ? 29 * soc / 100 : 0;
@@ -1489,7 +1498,8 @@ static void drawStatus() {
     unsigned long mag = ma < 0 ? -ma : ma;
     unsigned long ca = (mag + 5) / 10;                         // centiamps, rounded
     unsigned long w = (mag * batteryMv() / 1000 + 500) / 1000;
-    snprintf(s, sizeof(s), "%u.%02uV", cv / 100, cv % 100);
+    if (batteryPresent()) snprintf(s, sizeof(s), "%u.%02uV", cv / 100, cv % 100);
+    else                  snprintf(s, sizeof(s), "NO BAT");
     oled.drawStr(0, 127, s);
     int left = oled.getStrWidth(s);
     snprintf(s, sizeof(s), "%luW", w);
