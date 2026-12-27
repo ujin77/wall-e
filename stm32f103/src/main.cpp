@@ -44,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.9.1"
+#define FW_VERSION "0.9.4"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -128,7 +128,7 @@ static const uint32_t CHG_HOLD_MS      = 10000;   // the full and low voltages m
 static const uint32_t I2C_HZ = 400000;            // working speed of I2C1
 
 // Compass
-static const uint16_t MAG_REC_ADDR    = 0x0040;   // heading correction record in FRAM, after the settings
+static const uint16_t MAG_REC_ADDR    = 0x0040;   // compass settings record in FRAM, after the settings
 static const uint32_t MAG_POLL_MS     = 50;       // how often to look for a finished measurement
 static const uint32_t MAG_LOST_MS     = 1000;     // no data this long -> ERR NODATA, search again
 static const uint32_t MAG_STUCK_MS    = 2000;     // identical raw values this long -> restart the chip
@@ -712,8 +712,9 @@ static void pollCharge() {
 // Modules marked HMC5883L are often fitted with a QMC5883L or QMC5883P: other address, registers
 // and byte order. The chip is found by address and ID.
 //
-// The module lies flat, chip up. With the X arrow forward (Y left) clockwise turns move the field
-// vector counterclockwise, so heading = atan2(y, x). Any other direction of the arrow, as well as a
+// The module lies flat. Chip up, with the X arrow forward (Y left), clockwise turns move the field
+// vector counterclockwise, so heading = atan2(y, x). Chip down Y points right and changes its sign;
+// that is set by hand, H FLIP 1. Any other direction of the arrow, as well as a
 // constant error, is corrected by one number: H OFS, degrees added to the measured angle.
 // No tilt compensation, and the distortion by the steel hull is not measured.
 
@@ -732,18 +733,20 @@ static const MagInfo MAG_INFO[] = {
 };
 
 static const uint32_t MAG_MAGIC   = 0x43474D57;    // bytes "WMGC" in FRAM
-static const uint8_t  MAG_VERSION = 2;             // 1 held an automatic calibration, ignored
+static const uint8_t  MAG_VERSION = 3;             // older records are ignored
 
 struct __attribute__((packed)) MagRecord {
   uint32_t magic;
   uint8_t  version;
   uint8_t  size;
   int16_t  offset;       // degrees, -359..359 (H OFS)
+  uint16_t flip;         // 1 = the module lies chip down (H FLIP)
   uint16_t crc;          // CRC-16/CCITT-FALSE over all bytes above
 };
 static const int16_t MAG_OFS_MAX = 359;
 
 static int16_t  magOffset;             // degrees added to the measured angle
+static bool     magFlip;               // the module lies chip down
 static MagChip  magChip = MAG_NONE;
 static bool     magValid;              // heading is being measured
 static uint32_t magPollMs, magDataMs;
@@ -820,17 +823,18 @@ static bool magRead(int16_t *v) {
   return !(st & 0x02);                                     // overflow flag
 }
 
-static void magLoadOffset() {
+static void magLoadSettings() {
   MagRecord c;
   if (framPresent && framRead(MAG_REC_ADDR, reinterpret_cast<uint8_t *>(&c), sizeof(c)) &&
       c.magic == MAG_MAGIC && c.version == MAG_VERSION && c.size == sizeof(c) &&
       c.crc == crc16(reinterpret_cast<const uint8_t *>(&c), offsetof(MagRecord, crc)) &&
-      c.offset >= -MAG_OFS_MAX && c.offset <= MAG_OFS_MAX) {
+      c.offset >= -MAG_OFS_MAX && c.offset <= MAG_OFS_MAX && c.flip <= 1) {
     magOffset = c.offset;
+    magFlip = c.flip;
   }
 }
 
-static bool magSaveOffset() {
+static bool magSaveSettings() {
   if (!framPresent) framPresent = i2cProbe(FRAM_I2C_ADDR);
   if (!framPresent) return false;
   MagRecord c, check;
@@ -838,6 +842,7 @@ static bool magSaveOffset() {
   c.version = MAG_VERSION;
   c.size = sizeof(c);
   c.offset = magOffset;
+  c.flip = magFlip;
   c.crc = crc16(reinterpret_cast<const uint8_t *>(&c), offsetof(MagRecord, crc));
   return framWrite(MAG_REC_ADDR, reinterpret_cast<const uint8_t *>(&c), sizeof(c)) &&
          framRead(MAG_REC_ADDR, reinterpret_cast<uint8_t *>(&check), sizeof(check)) &&
@@ -846,7 +851,7 @@ static bool magSaveOffset() {
 
 // Degrees clockwise from magnetic north, 0..359
 static int magHeading() {
-  int deg = (int)lroundf(atan2f(magFy, magFx) * 57.29578f) + magOffset;
+  int deg = (int)lroundf(atan2f(magFlip ? -magFy : magFy, magFx) * 57.29578f) + magOffset;
   return ((deg % 360) + 360) % 360;
 }
 
@@ -890,7 +895,7 @@ static void setupI2c() {
 }
 
 // ---------------------------------------------------------------------------
-// I2C diagnostics: command I2C
+// I2C diagnostics: commands I2C and I2C <addr>
 // ---------------------------------------------------------------------------
 // Which addresses answer, and what the ID registers of the INA226 and the compass chips return, at
 // 100 kHz and at the working speed. Tells apart a module that is silent, one that answers with a
@@ -956,6 +961,21 @@ static void sendI2cScan() {
   char s[24];
   for (uint8_t i = 0; i < I2C_ID_COUNT; i++) {
     snprintf(s, sizeof(s), " %02X.%02X=%s/%s", I2C_IDS[i].addr, I2C_IDS[i].reg, id[0][i], id[1][i]);
+    Serial.print(s);
+  }
+  Serial.println("");
+}
+
+// REG <addr> <register 0> ... <register 15> in hex, "-" = not read. One register per transfer: not
+// every chip advances the register number by itself.
+static void sendI2cRegs(uint8_t addr) {
+  char s[8];
+  snprintf(s, sizeof(s), "REG %02X", addr);
+  Serial.print(s);
+  for (uint8_t reg = 0; reg < 16; reg++) {
+    uint8_t v;
+    if (i2cReadRegs(addr, reg, &v, 1)) snprintf(s, sizeof(s), " %02X", v);
+    else                               snprintf(s, sizeof(s), " -");
     Serial.print(s);
   }
   Serial.println("");
@@ -1101,7 +1121,16 @@ static void handleHeading(char *p) {
     if (!parseLong(p, deg) || !atEnd(p)) { reply("ERR ARGS"); return; }
     if (deg < -MAG_OFS_MAX || deg > MAG_OFS_MAX) { reply("ERR RANGE"); return; }
     magOffset = (int16_t)deg;
-    reply(magSaveOffset() ? "OK" : "ERR FRAM");
+    reply(magSaveSettings() ? "OK" : "ERR FRAM");
+    return;
+  }
+
+  if (parseWord(p, "FLIP")) {            // H FLIP -> FLIP <0|1> | H FLIP <0|1> : 1 = chip down
+    if (atEnd(p)) { reply(magFlip ? "FLIP 1" : "FLIP 0"); return; }
+    if (!parseLong(p, deg) || !atEnd(p)) { reply("ERR ARGS"); return; }
+    if (deg != 0 && deg != 1) { reply("ERR RANGE"); return; }
+    magFlip = deg;
+    reply(magSaveSettings() ? "OK" : "ERR FRAM");
     return;
   }
 
@@ -1303,8 +1332,16 @@ static void handleLine(char *line) {
       handleBattery(p);
       return;
 
-    case 'I':  // battery current: I | bus diagnostics: I2C
-      if (p[0] == '2' && p[1] == 'C' && atEnd(p + 2)) {
+    case 'I':  // battery current: I | bus diagnostics: I2C | I2C <addr, hex>
+      if (p[0] == '2' && p[1] == 'C' && (p[2] == '\0' || p[2] == ' ' || p[2] == '\t')) {
+        p += 2;
+        bool scan = atEnd(p);
+        if (!scan) {
+          char *end;
+          a = strtol(p, &end, 16);
+          if (end == p || !atEnd(end)) { reply("ERR ARGS"); return; }
+          if (a < 0x08 || a > 0x77) { reply("ERR RANGE"); return; }
+        }
         bool moving;
         {
           IrqLock lock;
@@ -1312,7 +1349,8 @@ static void handleLine(char *line) {
         }
         if (moving) { reply("ERR BUSY"); return; }           // the scan holds up X for up to 1 s
         touchHost();
-        sendI2cScan();
+        if (scan) sendI2cScan();
+        else      sendI2cRegs((uint8_t)a);
         return;
       }
       if (!atEnd(p)) { reply("ERR ARGS"); return; }
@@ -1320,7 +1358,7 @@ static void handleLine(char *line) {
       sendCurrent();
       return;
 
-    case 'H':  // compass: H | H RAW | H OFS <deg>
+    case 'H':  // compass: H | H RAW | H OFS <deg> | H FLIP [0|1]
       touchHost();
       handleHeading(p);
       return;
@@ -1576,7 +1614,7 @@ void setup() {
   applyMotionSettings();
   inaBegin();
   chargeLoad();
-  magLoadOffset();
+  magLoadSettings();
   magBegin();
   setupControlTick();
 

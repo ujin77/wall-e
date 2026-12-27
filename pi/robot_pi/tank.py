@@ -377,6 +377,10 @@ class Tank:
         """Degrees added to the measured heading, -359..359, + = clockwise; stored in FRAM."""
         self._ok(f"H OFS {int(deg)}")
 
+    def set_compass_flip(self, chip_down: bool) -> None:
+        """Whether the compass module lies chip down; stored in FRAM."""
+        self._ok(f"H FLIP {int(chip_down)}")
+
     def battery_calibrate(self, mv: int) -> None:
         self._ok(f"B CAL {int(mv)}")
 

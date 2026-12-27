@@ -114,6 +114,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec("B FULL", "Батарея щойно повністю заряджена", "OK"),
     CommandSpec("I", "Струм батареї", "CUR <mA> <block_mA> <over>"),
     CommandSpec("I2C", "Перевірка шини I2C", "I2C 100:… 400:… <addr>.<reg>=<id>/<id> …"),
+    CommandSpec("I2C 0C", "Регістри пристрою 0C (hex-адреса)", "REG <addr> <reg0> … <reg15>"),
     CommandSpec("H", "Компас: курс", "HDG <deg> <ofs> <chip>"),
     CommandSpec("H RAW", "Компас: сирі покази", "RAW <x> <y> <z> <chip> <restarts>"),
     CommandSpec(
@@ -121,6 +122,13 @@ COMMANDS: tuple[CommandSpec, ...] = (
         "Поправка курсу, + за годинниковою",
         "OK",
         (Arg("deg", -359, 359, 0, "°"),),
+    ),
+    CommandSpec("H FLIP", "Компас чипом донизу?", "FLIP <0|1>"),
+    CommandSpec(
+        "H FLIP {}",
+        "Плата компаса: 0 чипом угору, 1 донизу",
+        "OK",
+        (Arg("flip", 0, 1, 0),),
     ),
     CommandSpec("W", "Зберегти A/D/T у FRAM", "OK"),
     CommandSpec("W RST", "A/D/T типові + зберегти", "OK"),
@@ -235,7 +243,7 @@ def self_test(send: Send) -> Iterator[CheckResult]:
     """Exercise every command without moving the tank or changing its settings.
 
     Setters (A, D, T) are sent with the values read back from C, so the
-    configuration is unchanged. B CAL / B RST / B CAP / B FULL / H OFS / W are
+    configuration is unchanged. B CAL / B RST / B CAP / B FULL / H OFS / H FLIP / W are
     skipped: they write FRAM.
     """
     yield _run(send, "P", "PONG", lambda r: r == "PONG")

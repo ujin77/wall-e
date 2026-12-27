@@ -35,6 +35,7 @@ class SimulatedTank:
         self.full = False  # B FULL was sent
         self.heading = 45
         self.heading_offset = 0
+        self.heading_flip = 0
         self._last_cmd = self._last_tick = self._started = time.monotonic()
         self._emit(f"EV BOOT tank_fw {SIM_VERSION}")
 
@@ -172,6 +173,8 @@ class SimulatedTank:
         if cmd == "I2C":
             if any(self.target) or any(self.current):
                 return self._emit("ERR BUSY")
+            if args:
+                return self._emit(f"REG {args[0].upper()}" + " -" * 16)
             return self._emit(
                 "I2C 100:1E,3C,40,50 400:1E,3C,40,50 40.FE=5449/5449 40.FF=2260/2260"
                 " 1E.0A=483433/483433 0D.0D=-/- 2C.00=-/-"
@@ -220,6 +223,13 @@ class SimulatedTank:
             )
         if args == ["RAW"]:
             return self._emit("RAW 130 -45 -290 1 0")
+        if args == ["FLIP"]:
+            return self._emit(f"FLIP {self.heading_flip}")
+        if args[0] == "FLIP" and len(args) == 2 and args[1].isdigit():
+            if int(args[1]) > 1:
+                return self._emit("ERR RANGE")
+            self.heading_flip = int(args[1])
+            return self._emit("OK")
         if args[0] == "OFS" and len(args) == 2 and args[1].lstrip("-").isdigit():
             deg = int(args[1])
             if not -359 <= deg <= 359:
