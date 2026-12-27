@@ -118,6 +118,7 @@ class Snapshot:
     charge_percent: int | None
     heading_deg: int | None
     heading_calibrated: bool | None
+    uptime_s: int | None  # since power-up; None with firmware 0.7.0
 
 
 _HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?$")
@@ -327,7 +328,7 @@ class Tank:
         """Everything that changes while running, in one request (firmware 0.7.0)."""
         reply = self.command("G")
         parts = reply.split()
-        if len(parts) != 12 or parts[0] != "ALL":
+        if len(parts) not in (12, 13) or parts[0] != "ALL":
             raise ValueError(f"unexpected reply: {reply!r}")
         v = [None if p == "-" else int(p) for p in parts[1:]]
         if None in v[:5]:
@@ -336,7 +337,17 @@ class Tank:
         def flag(x: int | None) -> bool | None:
             return None if x is None else bool(x)
 
-        return Snapshot(*v[:4], bool(v[4]), v[5], v[6], flag(v[7]), v[8], v[9], flag(v[10]))
+        return Snapshot(
+            *v[:4],
+            bool(v[4]),
+            v[5],
+            v[6],
+            flag(v[7]),
+            v[8],
+            v[9],
+            flag(v[10]),
+            v[11] if len(v) > 11 else None,
+        )
 
     def config(self) -> Config:
         return Config(*_ints(self.command("C"), "CFG", 5))
