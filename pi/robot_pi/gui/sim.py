@@ -34,7 +34,7 @@ class SimulatedTank:
         self.capacity = 0
         self.full = False  # B FULL was sent
         self.heading = 45
-        self.heading_cal = False
+        self.heading_offset = 0
         self._last_cmd = self._last_tick = self._started = time.monotonic()
         self._emit(f"EV BOOT tank_fw {SIM_VERSION}")
 
@@ -156,7 +156,7 @@ class SimulatedTank:
             soc = "100" if self.capacity and self.full and self.battery_mv is not None else "-"
             return self._emit(
                 f"ALL {self.target[0]} {self.target[1]} {c[0]} {c[1]} {int(self.failsafe)} "
-                f"{bat} {soc} {self.heading} {int(self.heading_cal)} "
+                f"{bat} {soc} {(self.heading + self.heading_offset) % 360} {self.heading_offset} "
                 f"{int(time.monotonic() - self._started)}"
             )
         if cmd == "C":
@@ -208,23 +208,16 @@ class SimulatedTank:
 
     def _compass(self, args: list[str]) -> None:
         if not args:
-            return self._emit(f"HDG {self.heading} {int(self.heading_cal)} 1")
+            return self._emit(
+                f"HDG {(self.heading + self.heading_offset) % 360} {self.heading_offset} 1"
+            )
         if args == ["RAW"]:
             return self._emit("RAW 130 -45 -290 1 0")
-        if args == ["CAL"]:  # the real one takes 30 s before the event
-            self.heading_cal = True
-            self._emit("OK")
-            return self._emit("EV HCAL OK")
-        if args == ["RST"]:
-            self.heading_cal = False
-            return self._emit("OK")
-        if args[0] == "SET" and len(args) == 2 and args[1].lstrip("-").isdigit():
+        if args[0] == "OFS" and len(args) == 2 and args[1].lstrip("-").isdigit():
             deg = int(args[1])
-            if not 0 <= deg <= 359:
+            if not -359 <= deg <= 359:
                 return self._emit("ERR RANGE")
-            if not self.heading_cal:
-                return self._emit("ERR NOCAL")
-            self.heading = deg
+            self.heading_offset = deg
             return self._emit("OK")
         self._emit("ERR ARGS")
 

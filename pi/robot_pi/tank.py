@@ -91,7 +91,7 @@ class Heading:
     """Compass, reply to H."""
 
     deg: int  # clockwise from magnetic north, 0..359
-    calibrated: bool  # False: the value is not to be trusted
+    offset: int  # correction included in deg, see set_heading_offset()
     chip: int  # 1 = HMC5883L, 2 = QMC5883L, 3 = QMC5883P
 
 
@@ -117,7 +117,7 @@ class Snapshot:
     battery_over: bool | None
     charge_percent: int | None
     heading_deg: int | None
-    heading_calibrated: bool | None
+    heading_offset: int | None  # correction included in heading_deg
     uptime_s: int | None  # since power-up; None with firmware 0.7.0
 
 
@@ -345,7 +345,7 @@ class Tank:
             flag(v[7]),
             v[8],
             v[9],
-            flag(v[10]),
+            v[10],
             v[11] if len(v) > 11 else None,
         )
 
@@ -371,8 +371,11 @@ class Tank:
         self._ok("B FULL")
 
     def heading(self) -> Heading:
-        deg, cal, chip = _ints(self.command("H"), "HDG", 3)
-        return Heading(deg, bool(cal), chip)
+        return Heading(*_ints(self.command("H"), "HDG", 3))
+
+    def set_heading_offset(self, deg: int) -> None:
+        """Degrees added to the measured heading, -359..359, + = clockwise; stored in FRAM."""
+        self._ok(f"H OFS {int(deg)}")
 
     def battery_calibrate(self, mv: int) -> None:
         self._ok(f"B CAL {int(mv)}")

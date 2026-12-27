@@ -44,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.8.2"
+#define FW_VERSION "0.9.0"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -125,13 +125,12 @@ static const uint16_t CHG_LOW_MV       = 12000;   // at a light load -> at most 
 static const int32_t  CHG_LIGHT_MA     = 2000;
 static const uint32_t CHG_HOLD_MS      = 10000;   // the full and low voltages must last this long
 
-// Compass. Without a calibration the heading assumes the X arrow on the module points forward.
-static const uint16_t MAG_REC_ADDR    = 0x0040;   // calibration record in FRAM, after the settings
+// Compass
+static const uint16_t MAG_REC_ADDR    = 0x0040;   // heading correction record in FRAM, after the settings
 static const uint32_t MAG_POLL_MS     = 50;       // how often to look for a finished measurement
 static const uint32_t MAG_LOST_MS     = 1000;     // no data this long -> ERR NODATA, search again
 static const uint32_t MAG_STUCK_MS    = 2000;     // identical raw values this long -> restart the chip
 static const uint32_t MAG_PROBE_MS    = 1000;     // search period while the module is missing
-static const uint32_t MAG_CAL_MS      = 30000;    // H CAL: turn the tank clockwise during this time
 static const float    MAG_FILTER      = 0.25f;    // IIR alpha per measurement -> tau ~0.2 s
 
 // OLED
@@ -711,14 +710,10 @@ static void pollCharge() {
 // Modules marked HMC5883L are often fitted with a QMC5883L or QMC5883P: other address, registers
 // and byte order. The chip is found by address and ID.
 //
-// The horizontal field vector draws a circle when the tank turns; the steel hull shifts and
-// stretches it. H CAL measures its center and radii over a few full clockwise turns, and also how
-// the module is mounted: the axis that changes least is the vertical one, the direction in which the
-// vector moves shows whether the module is upside down. So it may lie flat, lie face down or stand
-// on any edge. What the turns cannot show is where the front of the tank is: that is H SET.
-// Before calibration the module is assumed flat, chip up, X arrow forward (Y left): clockwise turns
-// move the vector counterclockwise, heading = atan2(y, x).
-// No tilt compensation: the heading is right on level ground only, module edges square to the hull.
+// The module lies flat, chip up. With the X arrow forward (Y left) clockwise turns move the field
+// vector counterclockwise, so heading = atan2(y, x). Any other direction of the arrow, as well as a
+// constant error, is corrected by one number: H OFS, degrees added to the measured angle.
+// No tilt compensation, and the distortion by the steel hull is not measured.
 
 enum MagChip : uint8_t { MAG_NONE = 0, MAG_HMC5883L = 1, MAG_QMC5883L = 2, MAG_QMC5883P = 3 };
 
@@ -726,54 +721,34 @@ struct MagInfo {
   uint8_t  addr;
   uint8_t  statusReg;    // bit 0 = data ready in all three chips
   uint8_t  dataReg;
-  uint16_t lsbPerGauss;  // in the range set by magConfigure()
 };
 static const MagInfo MAG_INFO[] = {
-  {0x00, 0x00, 0x00, 1},
-  {0x1E, 0x09, 0x03, 660},     // HMC5883L, +-2.5 G
-  {0x0D, 0x06, 0x00, 3000},    // QMC5883L, +-8 G
-  {0x2C, 0x09, 0x01, 3750},    // QMC5883P, +-8 G
+  {0x00, 0x00, 0x00},
+  {0x1E, 0x09, 0x03},     // HMC5883L, +-2.5 G
+  {0x0D, 0x06, 0x00},     // QMC5883L, +-8 G
+  {0x2C, 0x09, 0x01},     // QMC5883P, +-8 G
 };
 
 static const uint32_t MAG_MAGIC   = 0x43474D57;    // bytes "WMGC" in FRAM
-static const uint8_t  MAG_VERSION = 1;
+static const uint8_t  MAG_VERSION = 2;             // 1 held an automatic calibration, ignored
 
-struct __attribute__((packed)) MagCal {
+struct __attribute__((packed)) MagRecord {
   uint32_t magic;
   uint8_t  version;
   uint8_t  size;
-  uint8_t  chip;         // MagChip the values belong to (raw units differ)
-  uint8_t  mount;        // MAG_MIRROR + horizontal axis pair << 1; 0 = flat, chip up
-  int16_t  offA, offB;   // center of the circle, raw units
-  int16_t  radA, radB;   // radii, raw units
-  int16_t  mountDeg;     // added to the measured angle, 0..359 (H SET)
+  int16_t  offset;       // degrees, -359..359 (H OFS)
   uint16_t crc;          // CRC-16/CCITT-FALSE over all bytes above
 };
-static_assert(sizeof(MagCal) + 2 <= 32, "compass record too large for one I2C write");
+static const int16_t MAG_OFS_MAX = 359;
 
-static const uint8_t MAG_MIRROR = 0x01;
-// Horizontal axes for each vertical one, right-handed: vertical Z, X, Y
-static const uint8_t MAG_PAIR[3][2] = {{0, 1}, {1, 2}, {2, 0}};
-
-static MagCal   magCal;                // valid only if magCalValid()
+static int16_t  magOffset;             // degrees added to the measured angle
 static MagChip  magChip = MAG_NONE;
 static bool     magValid;              // heading is being measured
 static uint32_t magPollMs, magDataMs;
 static int16_t  magRaw[3];             // last measurement, X Y Z
 static uint32_t magChangeMs;           // when it last differed from the one before
 static uint16_t magRestarts;           // chip restarts because of a frozen reading
-static float    magFx, magFy;          // filtered field vector, calibrated
-
-static struct {
-  bool     active;
-  bool     any;                        // first sample taken
-  uint32_t startMs;
-  int16_t  lo[3], hi[3];               // per axis: X, Y, Z
-  int16_t  first[3], last[3];
-  int64_t  area2[3];                   // per MAG_PAIR: twice the signed area swept, > 0 = counterclockwise
-} magRun;
-
-static bool magCalValid() { return magCal.magic == MAG_MAGIC && magCal.chip == magChip; }
+static float    magFx, magFy;          // filtered field vector, raw units
 
 static bool i2cReadRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
   Wire.beginTransmission(addr);
@@ -837,108 +812,44 @@ static bool magRead(int16_t *v) {
     v[0] = (int16_t)((d[0] << 8) | d[1]);
     v[2] = (int16_t)((d[2] << 8) | d[3]);
     v[1] = (int16_t)((d[4] << 8) | d[5]);
-    return v[0] != -4096 && v[1] != -4096 && v[2] != -4096;   // -4096 = overflow
+    return v[0] != -4096 && v[1] != -4096;                 // -4096 = overflow; Z is not used
   }
   for (uint8_t i = 0; i < 3; i++) v[i] = (int16_t)((d[2 * i + 1] << 8) | d[2 * i]);   // little endian, X Y Z
   return !(st & 0x02);                                     // overflow flag
 }
 
-static void magLoadCal() {
-  MagCal c;
+static void magLoadOffset() {
+  MagRecord c;
   if (framPresent && framRead(MAG_REC_ADDR, reinterpret_cast<uint8_t *>(&c), sizeof(c)) &&
       c.magic == MAG_MAGIC && c.version == MAG_VERSION && c.size == sizeof(c) &&
-      c.crc == crc16(reinterpret_cast<const uint8_t *>(&c), offsetof(MagCal, crc)) &&
-      c.radA > 0 && c.radB > 0 && (c.mount >> 1) < 3 && c.mountDeg >= 0 && c.mountDeg < 360) {
-    magCal = c;
+      c.crc == crc16(reinterpret_cast<const uint8_t *>(&c), offsetof(MagRecord, crc)) &&
+      c.offset >= -MAG_OFS_MAX && c.offset <= MAG_OFS_MAX) {
+    magOffset = c.offset;
   }
 }
 
-static bool magSaveCal() {
+static bool magSaveOffset() {
   if (!framPresent) framPresent = i2cProbe(FRAM_I2C_ADDR);
   if (!framPresent) return false;
-  magCal.crc = crc16(reinterpret_cast<const uint8_t *>(&magCal), offsetof(MagCal, crc));
-  MagCal check;
-  return framWrite(MAG_REC_ADDR, reinterpret_cast<const uint8_t *>(&magCal), sizeof(magCal)) &&
+  MagRecord c, check;
+  c.magic = MAG_MAGIC;
+  c.version = MAG_VERSION;
+  c.size = sizeof(c);
+  c.offset = magOffset;
+  c.crc = crc16(reinterpret_cast<const uint8_t *>(&c), offsetof(MagRecord, crc));
+  return framWrite(MAG_REC_ADDR, reinterpret_cast<const uint8_t *>(&c), sizeof(c)) &&
          framRead(MAG_REC_ADDR, reinterpret_cast<uint8_t *>(&check), sizeof(check)) &&
-         memcmp(&check, &magCal, sizeof(check)) == 0;
+         memcmp(&check, &c, sizeof(c)) == 0;
 }
 
 // Degrees clockwise from magnetic north, 0..359
 static int magHeading() {
-  int deg = (int)lroundf(atan2f(magFy, magFx) * 57.29578f);
-  if (magCalValid()) deg += magCal.mountDeg;
+  int deg = (int)lroundf(atan2f(magFy, magFx) * 57.29578f) + magOffset;
   return ((deg % 360) + 360) % 360;
-}
-
-static void magCalStart() {
-  memset(&magRun, 0, sizeof(magRun));
-  magRun.active = true;
-  magRun.startMs = millis();
-}
-
-// Twice the area of the triangle between the origin and two points of the given axis pair
-static int64_t magCross(const int16_t *p, const int16_t *q, uint8_t pair) {
-  uint8_t a = MAG_PAIR[pair][0], b = MAG_PAIR[pair][1];
-  return (int64_t)p[a] * q[b] - (int64_t)q[a] * p[b];
-}
-
-static void magCalAdd(const int16_t *v) {
-  if (!magRun.any) {
-    magRun.any = true;
-    memcpy(magRun.lo, v, sizeof(magRun.lo));
-    memcpy(magRun.hi, v, sizeof(magRun.hi));
-    memcpy(magRun.first, v, sizeof(magRun.first));
-  } else {
-    for (uint8_t i = 0; i < 3; i++) {
-      if (v[i] < magRun.lo[i]) magRun.lo[i] = v[i];
-      if (v[i] > magRun.hi[i]) magRun.hi[i] = v[i];
-      magRun.area2[i] += magCross(magRun.last, v, i);
-    }
-  }
-  memcpy(magRun.last, v, sizeof(magRun.last));
-}
-
-// Accept the run if it looks like at least one full turn in one direction
-static bool magCalFinish() {
-  magRun.active = false;
-  if (!magRun.any || magChip == MAG_NONE) return false;
-  int32_t rad[3];
-  for (uint8_t i = 0; i < 3; i++) rad[i] = ((int32_t)magRun.hi[i] - magRun.lo[i]) / 2;
-  uint8_t pair = 0;                                        // vertical = the axis that changed least
-  if (rad[0] < rad[2] && rad[0] <= rad[1]) pair = 1;
-  else if (rad[1] < rad[2] && rad[1] < rad[0]) pair = 2;
-  uint8_t a = MAG_PAIR[pair][0], b = MAG_PAIR[pair][1];
-
-  int32_t least = MAG_INFO[magChip].lsbPerGauss / 20;      // 0.05 G; the Earth gives ~0.2 G
-  if (rad[a] < least || rad[b] < least || rad[a] > 2 * rad[b] || rad[b] > 2 * rad[a]) return false;
-  int64_t a2 = magRun.area2[pair] + magCross(magRun.last, magRun.first, pair);   // close the curve
-  float turns = (float)a2 / (6.2831853f * (float)rad[a] * (float)rad[b]);
-  if (fabsf(turns) < 0.8f) return false;
-
-  uint8_t mount = (uint8_t)(pair << 1) | (turns < 0 ? MAG_MIRROR : 0);
-  int16_t deg = magCalValid() && magCal.mount == mount ? magCal.mountDeg : 0;
-  memset(&magCal, 0, sizeof(magCal));
-  magCal.magic = MAG_MAGIC;
-  magCal.version = MAG_VERSION;
-  magCal.size = sizeof(magCal);
-  magCal.chip = magChip;
-  magCal.mount = mount;
-  magCal.offA = (int16_t)(((int32_t)magRun.hi[a] + magRun.lo[a]) / 2);
-  magCal.offB = (int16_t)(((int32_t)magRun.hi[b] + magRun.lo[b]) / 2);
-  magCal.radA = (int16_t)rad[a];
-  magCal.radB = (int16_t)rad[b];
-  magCal.mountDeg = deg;
-  magValid = false;                                        // restart the filter in the new scale
-  return true;
 }
 
 static void pollCompass() {
   uint32_t now = millis();
-  if (magRun.active && now - magRun.startMs >= MAG_CAL_MS) {
-    if (!magCalFinish())    Serial.println("EV HCAL FAIL");
-    else if (magSaveCal())  Serial.println("EV HCAL OK");
-    else                    Serial.println("EV HCAL NOFRAM");   // works until power-off
-  }
   if (magChip == MAG_NONE) {
     if (now - magPollMs >= MAG_PROBE_MS) magBegin();
     return;
@@ -960,14 +871,7 @@ static void pollCompass() {
       if (!magConfigure(magChip)) { magChip = MAG_NONE; magValid = false; }
       return;
     }
-    if (magRun.active) magCalAdd(v);
     float fx = v[0], fy = v[1];
-    if (magCalValid()) {
-      const uint8_t *axes = MAG_PAIR[magCal.mount >> 1];
-      fx = (float)(v[axes[0]] - magCal.offA) / magCal.radA;
-      fy = (float)(v[axes[1]] - magCal.offB) / magCal.radB;
-      if (magCal.mount & MAG_MIRROR) fy = -fy;
-    }
     if (!magValid) { magFx = fx; magFy = fy; magValid = true; }
     else { magFx += (fx - magFx) * MAG_FILTER; magFy += (fy - magFy) * MAG_FILTER; }
   } else if (now - magDataMs >= MAG_LOST_MS) {
@@ -1099,11 +1003,11 @@ static void sendCurrent() {              // I -> CUR <filtered_mA> <last_block_m
 }
 
 static void handleHeading(char *p) {
-  if (atEnd(p)) {                        // H -> HDG <deg> <calibrated> <chip>
+  if (atEnd(p)) {                        // H -> HDG <deg> <correction> <chip>
     if (!magValid) { reply("ERR NODATA"); return; }
     Serial.print("HDG ");
     Serial.print(magHeading()); Serial.print(' ');
-    Serial.print(magCalValid() ? 1 : 0); Serial.print(' ');
+    Serial.print((int)magOffset); Serial.print(' ');
     Serial.println((int)magChip);
     return;
   }
@@ -1119,30 +1023,11 @@ static void handleHeading(char *p) {
   }
 
   long deg;
-  if (parseWord(p, "CAL")) {             // H CAL : collect for MAG_CAL_MS, then EV HCAL ...
-    if (!atEnd(p)) { reply("ERR ARGS"); return; }
-    if (!magValid) { reply("ERR NODATA"); return; }
-    magCalStart();
-    reply("OK");
-    return;
-  }
-
-  if (parseWord(p, "SET")) {             // H SET <deg> : the tank points there now
+  if (parseWord(p, "OFS")) {             // H OFS <deg> : heading correction, + = clockwise, 0 = none
     if (!parseLong(p, deg) || !atEnd(p)) { reply("ERR ARGS"); return; }
-    if (deg < 0 || deg > 359) { reply("ERR RANGE"); return; }
-    if (!magValid) { reply("ERR NODATA"); return; }
-    if (!magCalValid()) { reply("ERR NOCAL"); return; }
-    magCal.mountDeg = (int16_t)((magCal.mountDeg + deg - magHeading() + 720) % 360);
-    reply(magSaveCal() ? "OK" : "ERR FRAM");
-    return;
-  }
-
-  if (parseWord(p, "RST")) {             // H RST : forget the calibration
-    if (!atEnd(p)) { reply("ERR ARGS"); return; }
-    memset(&magCal, 0, sizeof(magCal));
-    magRun.active = false;
-    magValid = false;
-    reply(magSaveCal() ? "OK" : "ERR FRAM");
+    if (deg < -MAG_OFS_MAX || deg > MAG_OFS_MAX) { reply("ERR RANGE"); return; }
+    magOffset = (int16_t)deg;
+    reply(magSaveOffset() ? "OK" : "ERR FRAM");
     return;
   }
 
@@ -1187,7 +1072,7 @@ static void sendAll() {
   int soc = chargePercent();
   if (soc >= 0) n += snprintf(s + n, sizeof(s) - n, " %d", soc);
   else          n += snprintf(s + n, sizeof(s) - n, " -");
-  if (magValid) n += snprintf(s + n, sizeof(s) - n, " %d %d", magHeading(), magCalValid() ? 1 : 0);
+  if (magValid) n += snprintf(s + n, sizeof(s) - n, " %d %d", magHeading(), (int)magOffset);
   else          n += snprintf(s + n, sizeof(s) - n, " - -");
   snprintf(s + n, sizeof(s) - n, " %lu", (unsigned long)(millis() / 1000));
   Serial.println(s);
@@ -1350,7 +1235,7 @@ static void handleLine(char *line) {
       sendCurrent();
       return;
 
-    case 'H':  // compass: H | H CAL | H SET <deg> | H RST
+    case 'H':  // compass: H | H RAW | H OFS <deg>
       touchHost();
       handleHeading(p);
       return;
@@ -1467,12 +1352,7 @@ static void drawCompass(int cx, int cy, int rad) {
   oled.drawHLine(cx - rad, cy, 4);
   oled.drawHLine(cx + rad - 3, cy, 4);
 
-  if (magRun.active) {                                       // seconds left to keep turning
-    uint32_t gone = millis() - magRun.startMs;
-    snprintf(s, sizeof(s), "%lu", gone < MAG_CAL_MS ? (unsigned long)(MAG_CAL_MS - gone + 999) / 1000 : 0UL);
-    oled.drawStr(cx - oled.getStrWidth(s) / 2, cy + 4, s);
-    snprintf(s, sizeof(s), "TURN R");
-  } else if (magValid) {
+  if (magValid) {
     int deg = magHeading();
     float a = deg * 0.01745329f, sn = sinf(a), cs = cosf(a);
     // Arrow outline for heading 0, pixels: right of / toward the front from the center
@@ -1483,8 +1363,7 @@ static void drawCompass(int cx, int cy, int rad) {
     oled.drawTriangle(tx, ty, px(-wing, -tail), py(-wing, -tail), nx, ny);
     oled.drawTriangle(tx, ty, px(wing, -tail), py(wing, -tail), nx, ny);
     static const char *const names[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
-    if (magCalValid()) snprintf(s, sizeof(s), "%d\xB0 %s", deg, names[((deg * 2 + 45) / 90) % 8]);
-    else               snprintf(s, sizeof(s), "%d\xB0 ?", deg);   // ? = not calibrated
+    snprintf(s, sizeof(s), "%d\xB0 %s", deg, names[((deg * 2 + 45) / 90) % 8]);
   } else {
     oled.drawStr(cx - 5, cy + 4, "--");
     snprintf(s, sizeof(s), "NO MAG");
@@ -1612,7 +1491,7 @@ void setup() {
   applyMotionSettings();
   inaBegin();
   chargeLoad();
-  magLoadCal();
+  magLoadOffset();
   magBegin();
   setupControlTick();
 

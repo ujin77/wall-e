@@ -95,15 +95,20 @@ def test_config_and_battery():
 
 def test_snapshot():
     tank, _ = make(
-        {"G": ["ALL 600 -600 450 -450 0 13420 -1840 0 78 215 1 3605", "ALL 0 0 0 0 1 - - - - - -"]}
+        {
+            "G": [
+                "ALL 600 -600 450 -450 0 13420 -1840 0 78 215 -66 3605",
+                "ALL 0 0 0 0 1 - - - - - -",
+            ]
+        }
     )
     s = tank.snapshot()
     assert (s.target_right, s.battery_ma, s.battery_over) == (-600, -1840, False)
     assert s.uptime_s == 3605
-    assert (s.charge_percent, s.heading_deg, s.heading_calibrated) == (78, 215, True)
+    assert (s.charge_percent, s.heading_deg, s.heading_offset) == (78, 215, -66)
     s = tank.snapshot()
     assert s.uptime_s is None  # firmware 0.7.0
-    assert s.failsafe and s.battery_mv is None and s.heading_calibrated is None
+    assert s.failsafe and s.battery_mv is None and s.heading_offset is None
 
 
 def test_charge():
@@ -116,9 +121,9 @@ def test_charge():
 
 
 def test_heading():
-    tank, _ = make({"H": ["HDG 215 1 2"]})
+    tank, _ = make({"H": ["HDG 215 -66 2"]})
     h = tank.heading()
-    assert (h.deg, h.calibrated, h.chip) == (215, True, 2)
+    assert (h.deg, h.offset, h.chip) == (215, -66, 2)
 
 
 def test_current():
