@@ -35,7 +35,7 @@ class SimulatedTank:
         self.full = False  # B FULL was sent
         self.heading = 45
         self.heading_cal = False
-        self._last_cmd = self._last_tick = time.monotonic()
+        self._last_cmd = self._last_tick = self._started = time.monotonic()
         self._emit(f"EV BOOT tank_fw {SIM_VERSION}")
 
     # -- transport --------------------------------------------------------
@@ -156,7 +156,8 @@ class SimulatedTank:
             soc = "100" if self.capacity and self.full and self.battery_mv is not None else "-"
             return self._emit(
                 f"ALL {self.target[0]} {self.target[1]} {c[0]} {c[1]} {int(self.failsafe)} "
-                f"{bat} {soc} {self.heading} {int(self.heading_cal)}"
+                f"{bat} {soc} {self.heading} {int(self.heading_cal)} "
+                f"{int(time.monotonic() - self._started)}"
             )
         if cmd == "C":
             return self._emit(

@@ -44,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.7.0"
+#define FW_VERSION "0.8.0"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -110,8 +110,13 @@ static const uint16_t CHG_CNT_ADDR     = 0x00A0;  // counter records, two altern
 static const uint16_t CHG_SLOT_SIZE    = 0x0020;
 static const uint32_t CHG_SAVE_MS      = 10000;   // how often the counter is stored
 static const uint16_t CHG_FULL_MV      = 14200;   // reached only on the charger -> 100 %
-static const uint16_t CHG_REST_FULL_MV = 13500;   // at power-up: rested right after a full charge -> 100 %
-static const uint32_t CHG_REST_MS      = 5000;    // when after the first reading that is checked
+// The battery is taken out for charging, so a charge shows only as a higher voltage at power-up.
+// Both readings are taken at a light load that lasted CHG_REST_MS.
+static const uint16_t CHG_REST_ADDR    = 0x00E0;  // last such voltage before power-off, in FRAM
+static const uint32_t CHG_REST_MS      = 5000;
+static const uint16_t CHG_REST_FULL_MV = 13500;   // at power-up this alone means a full charge -> 100 %
+static const uint16_t CHG_RISE_FULL_MV = 13350;   // or this much ...
+static const uint16_t CHG_RISE_MV      = 100;     // ... and this far above the voltage before power-off
 static const uint16_t CHG_LOW_MV       = 12000;   // at a light load -> at most 10 % left
 static const int32_t  CHG_LIGHT_MA     = 2000;
 static const uint32_t CHG_HOLD_MS      = 10000;   // the full and low voltages must last this long
@@ -532,6 +537,7 @@ static bool saveSettings() {
 
 static const uint32_t CHG_CAP_MAGIC = 0x50414357;  // bytes "WCAP" in FRAM
 static const uint32_t CHG_CNT_MAGIC = 0x4E434357;  // bytes "WCCN"
+static const uint32_t CHG_REST_MAGIC = 0x56524357; // bytes "WCRV"
 
 struct __attribute__((packed)) ChargeCap {
   uint32_t magic;
@@ -546,6 +552,12 @@ struct __attribute__((packed)) ChargeCount {
   uint16_t crc;
 };
 
+struct __attribute__((packed)) ChargeRest {
+  uint32_t magic;
+  uint16_t mv;
+  uint16_t crc;
+};
+
 static const int64_t MAMS_PER_UAH = 3600;          // mA * ms in 1 uAh
 static const long    CHG_CAP_MIN = 100, CHG_CAP_MAX = 200000;   // mAh, B CAP limits
 
@@ -556,8 +568,11 @@ static int32_t  chgSavedUah;
 static uint16_t chgSeq;
 static uint32_t chgSaveMs;
 static uint32_t chgDataMs;             // inaDataMs of the last sample counted
-static uint32_t chgFirstMs;            // first sample after power-up
-static bool     chgStarted, chgRestDone;
+static bool     chgStarted;
+static bool     chgRestDone;           // power-up voltage has been checked
+static uint16_t chgRestMv;             // light-load voltage in FRAM, 0 = none
+static uint32_t chgRestSaveMs;
+static uint32_t chgLightMs;            // last time the load was not light
 static uint32_t chgHighMs, chgLowMs;   // last time the voltage was not high / not low
 
 template <typename T> static bool recordLoad(uint16_t addr, uint32_t magic, T &rec) {
@@ -579,6 +594,8 @@ template <typename T> static bool recordSave(uint16_t addr, T &rec) {
 static void chargeLoad() {
   ChargeCap cap;
   if (recordLoad(CHG_CAP_ADDR, CHG_CAP_MAGIC, cap) && cap.capMah <= (uint32_t)CHG_CAP_MAX) chgCapMah = cap.capMah;
+  ChargeRest rest;
+  if (recordLoad(CHG_REST_ADDR, CHG_REST_MAGIC, rest)) chgRestMv = rest.mv;
   for (uint8_t slot = 0; slot < 2; slot++) {
     ChargeCount c;
     if (!recordLoad(CHG_CNT_ADDR + slot * CHG_SLOT_SIZE, CHG_CNT_MAGIC, c)) continue;
@@ -588,6 +605,14 @@ static void chargeLoad() {
     chgSavedUah = c.usedUah;
     chgUsedMams = (int64_t)c.usedUah * MAMS_PER_UAH;
   }
+}
+
+static void chargeSaveRest(uint16_t mv) {
+  ChargeRest rest;
+  rest.magic = CHG_REST_MAGIC;
+  rest.mv = chgRestMv = mv;
+  chgRestSaveMs = millis();
+  recordSave(CHG_REST_ADDR, rest);
 }
 
 static bool chargeSaveCount() {
@@ -633,8 +658,7 @@ static void pollCharge() {
   if (!chgStarted) {
     chgStarted = true;
     chgDataMs = inaDataMs;
-    chgHighMs = chgLowMs = now;
-    if (!chgFirstMs) chgFirstMs = now;
+    chgHighMs = chgLowMs = chgLightMs = now;
     return;
   }
   if (inaDataMs == chgDataMs) return;                      // no new sample
@@ -645,9 +669,19 @@ static void pollCharge() {
   if (chgUsedMams < 0) chgUsedMams = 0;
   if (cap && chgUsedMams > cap) chgUsedMams = cap;
 
-  if (!chgRestDone && now - chgFirstMs >= CHG_REST_MS) {   // once per power-up
-    chgRestDone = true;
-    if (mv >= CHG_REST_FULL_MV && ma >= 0) chargeSetFull();   // ma < 0: charging, not rested
+  if (ma < 0 || ma > CHG_LIGHT_MA) {
+    chgLightMs = now;
+  } else if (now - chgLightMs >= CHG_REST_MS) {
+    if (!chgRestDone) {                                    // once per power-up
+      chgRestDone = true;
+      if (mv >= CHG_REST_FULL_MV || (chgRestMv && mv >= CHG_RISE_FULL_MV && mv - chgRestMv >= CHG_RISE_MV)) {
+        chargeSetFull();
+        Serial.println("EV CHARGED");
+      }
+      chargeSaveRest((uint16_t)mv);
+    } else if (now - chgRestSaveMs >= CHG_SAVE_MS && abs(mv - chgRestMv) >= 10) {
+      chargeSaveRest((uint16_t)mv);
+    }
   }
   if (mv < CHG_FULL_MV) chgHighMs = now;
   else if (now - chgHighMs >= CHG_HOLD_MS) chargeSetFull();
@@ -667,11 +701,14 @@ static void pollCharge() {
 // Modules marked HMC5883L are often fitted with a QMC5883L or QMC5883P: other address, registers
 // and byte order. The chip is found by address and ID.
 //
-// Seen from above with X forward and Y left, the horizontal field vector turns counterclockwise
-// when the tank turns clockwise, so heading = atan2(y, x). The steel hull shifts and stretches the
-// circle that the vector draws; H CAL measures its center and radii over a few full turns. The
-// direction of the turn also tells whether Y is mirrored (module upside down, or clone axes).
-// No tilt compensation: the heading is right on level ground only.
+// The horizontal field vector draws a circle when the tank turns; the steel hull shifts and
+// stretches it. H CAL measures its center and radii over a few full clockwise turns, and also how
+// the module is mounted: the axis that changes least is the vertical one, the direction in which the
+// vector moves shows whether the module is upside down. So it may lie flat, lie face down or stand
+// on any edge. What the turns cannot show is where the front of the tank is: that is H SET.
+// Before calibration the module is assumed flat, chip up, X arrow forward (Y left): clockwise turns
+// move the vector counterclockwise, heading = atan2(y, x).
+// No tilt compensation: the heading is right on level ground only, module edges square to the hull.
 
 enum MagChip : uint8_t { MAG_NONE = 0, MAG_HMC5883L = 1, MAG_QMC5883L = 2, MAG_QMC5883P = 3 };
 
@@ -696,13 +733,17 @@ struct __attribute__((packed)) MagCal {
   uint8_t  version;
   uint8_t  size;
   uint8_t  chip;         // MagChip the values belong to (raw units differ)
-  uint8_t  mirror;       // 1 = Y points right
-  int16_t  offX, offY;   // center of the circle, raw units
-  int16_t  radX, radY;   // radii, raw units
+  uint8_t  mount;        // MAG_MIRROR + horizontal axis pair << 1; 0 = flat, chip up
+  int16_t  offA, offB;   // center of the circle, raw units
+  int16_t  radA, radB;   // radii, raw units
   int16_t  mountDeg;     // added to the measured angle, 0..359 (H SET)
   uint16_t crc;          // CRC-16/CCITT-FALSE over all bytes above
 };
 static_assert(sizeof(MagCal) + 2 <= 32, "compass record too large for one I2C write");
+
+static const uint8_t MAG_MIRROR = 0x01;
+// Horizontal axes for each vertical one, right-handed: vertical Z, X, Y
+static const uint8_t MAG_PAIR[3][2] = {{0, 1}, {1, 2}, {2, 0}};
 
 static MagCal   magCal;                // valid only if magCalValid()
 static MagChip  magChip = MAG_NONE;
@@ -714,9 +755,9 @@ static struct {
   bool     active;
   bool     any;                        // first sample taken
   uint32_t startMs;
-  int16_t  minX, maxX, minY, maxY;
-  int16_t  firstX, firstY, lastX, lastY;
-  int64_t  area2;                      // twice the signed area swept, > 0 = counterclockwise
+  int16_t  lo[3], hi[3];               // per axis: X, Y, Z
+  int16_t  first[3], last[3];
+  int64_t  area2[3];                   // per MAG_PAIR: twice the signed area swept, > 0 = counterclockwise
 } magRun;
 
 static bool magCalValid() { return magCal.magic == MAG_MAGIC && magCal.chip == magChip; }
@@ -765,19 +806,19 @@ static void magBegin() {
   magPollMs = magDataMs = millis();
 }
 
-// Horizontal axes only. False = no new data, bus error or out of range.
-static bool magRead(int16_t &x, int16_t &y) {
+// X, Y, Z. False = no new data, bus error or out of range.
+static bool magRead(int16_t *v) {
   const MagInfo &m = MAG_INFO[magChip];
   uint8_t st, d[6];
   if (!i2cReadRegs(m.addr, m.statusReg, &st, 1) || !(st & 0x01)) return false;
   if (!i2cReadRegs(m.addr, m.dataReg, d, 6)) return false;
   if (magChip == MAG_HMC5883L) {                           // big endian, order X Z Y
-    x = (int16_t)((d[0] << 8) | d[1]);
-    y = (int16_t)((d[4] << 8) | d[5]);
-    return x != -4096 && y != -4096;                       // -4096 = overflow
+    v[0] = (int16_t)((d[0] << 8) | d[1]);
+    v[2] = (int16_t)((d[2] << 8) | d[3]);
+    v[1] = (int16_t)((d[4] << 8) | d[5]);
+    return v[0] != -4096 && v[1] != -4096 && v[2] != -4096;   // -4096 = overflow
   }
-  x = (int16_t)((d[1] << 8) | d[0]);                       // little endian, order X Y Z
-  y = (int16_t)((d[3] << 8) | d[2]);
+  for (uint8_t i = 0; i < 3; i++) v[i] = (int16_t)((d[2 * i + 1] << 8) | d[2 * i]);   // little endian, X Y Z
   return !(st & 0x02);                                     // overflow flag
 }
 
@@ -786,7 +827,7 @@ static void magLoadCal() {
   if (framPresent && framRead(MAG_REC_ADDR, reinterpret_cast<uint8_t *>(&c), sizeof(c)) &&
       c.magic == MAG_MAGIC && c.version == MAG_VERSION && c.size == sizeof(c) &&
       c.crc == crc16(reinterpret_cast<const uint8_t *>(&c), offsetof(MagCal, crc)) &&
-      c.radX > 0 && c.radY > 0 && c.mountDeg >= 0 && c.mountDeg < 360) {
+      c.radA > 0 && c.radB > 0 && (c.mount >> 1) < 3 && c.mountDeg >= 0 && c.mountDeg < 360) {
     magCal = c;
   }
 }
@@ -814,48 +855,58 @@ static void magCalStart() {
   magRun.startMs = millis();
 }
 
-static void magCalAdd(int16_t x, int16_t y) {
+// Twice the area of the triangle between the origin and two points of the given axis pair
+static int64_t magCross(const int16_t *p, const int16_t *q, uint8_t pair) {
+  uint8_t a = MAG_PAIR[pair][0], b = MAG_PAIR[pair][1];
+  return (int64_t)p[a] * q[b] - (int64_t)q[a] * p[b];
+}
+
+static void magCalAdd(const int16_t *v) {
   if (!magRun.any) {
     magRun.any = true;
-    magRun.minX = magRun.maxX = magRun.firstX = x;
-    magRun.minY = magRun.maxY = magRun.firstY = y;
+    memcpy(magRun.lo, v, sizeof(magRun.lo));
+    memcpy(magRun.hi, v, sizeof(magRun.hi));
+    memcpy(magRun.first, v, sizeof(magRun.first));
   } else {
-    if (x < magRun.minX) magRun.minX = x;
-    if (x > magRun.maxX) magRun.maxX = x;
-    if (y < magRun.minY) magRun.minY = y;
-    if (y > magRun.maxY) magRun.maxY = y;
-    magRun.area2 += (int64_t)magRun.lastX * y - (int64_t)x * magRun.lastY;
+    for (uint8_t i = 0; i < 3; i++) {
+      if (v[i] < magRun.lo[i]) magRun.lo[i] = v[i];
+      if (v[i] > magRun.hi[i]) magRun.hi[i] = v[i];
+      magRun.area2[i] += magCross(magRun.last, v, i);
+    }
   }
-  magRun.lastX = x;
-  magRun.lastY = y;
+  memcpy(magRun.last, v, sizeof(magRun.last));
 }
 
 // Accept the run if it looks like at least one full turn in one direction
 static bool magCalFinish() {
   magRun.active = false;
   if (!magRun.any || magChip == MAG_NONE) return false;
-  int32_t rx = ((int32_t)magRun.maxX - magRun.minX) / 2;
-  int32_t ry = ((int32_t)magRun.maxY - magRun.minY) / 2;
+  int32_t rad[3];
+  for (uint8_t i = 0; i < 3; i++) rad[i] = ((int32_t)magRun.hi[i] - magRun.lo[i]) / 2;
+  uint8_t pair = 0;                                        // vertical = the axis that changed least
+  if (rad[0] < rad[2] && rad[0] <= rad[1]) pair = 1;
+  else if (rad[1] < rad[2] && rad[1] < rad[0]) pair = 2;
+  uint8_t a = MAG_PAIR[pair][0], b = MAG_PAIR[pair][1];
+
   int32_t least = MAG_INFO[magChip].lsbPerGauss / 20;      // 0.05 G; the Earth gives ~0.2 G
-  if (rx < least || ry < least || rx > 2 * ry || ry > 2 * rx) return false;
-  int64_t a2 = magRun.area2 + (int64_t)magRun.lastX * magRun.firstY -
-               (int64_t)magRun.firstX * magRun.lastY;      // close the curve
-  float turns = (float)a2 / (6.2831853f * (float)rx * (float)ry);
+  if (rad[a] < least || rad[b] < least || rad[a] > 2 * rad[b] || rad[b] > 2 * rad[a]) return false;
+  int64_t a2 = magRun.area2[pair] + magCross(magRun.last, magRun.first, pair);   // close the curve
+  float turns = (float)a2 / (6.2831853f * (float)rad[a] * (float)rad[b]);
   if (fabsf(turns) < 0.8f) return false;
 
-  uint8_t mirror = turns < 0;
-  int16_t mount = magCalValid() && magCal.mirror == mirror ? magCal.mountDeg : 0;
+  uint8_t mount = (uint8_t)(pair << 1) | (turns < 0 ? MAG_MIRROR : 0);
+  int16_t deg = magCalValid() && magCal.mount == mount ? magCal.mountDeg : 0;
   memset(&magCal, 0, sizeof(magCal));
   magCal.magic = MAG_MAGIC;
   magCal.version = MAG_VERSION;
   magCal.size = sizeof(magCal);
   magCal.chip = magChip;
-  magCal.mirror = mirror;
-  magCal.offX = (int16_t)(((int32_t)magRun.maxX + magRun.minX) / 2);
-  magCal.offY = (int16_t)(((int32_t)magRun.maxY + magRun.minY) / 2);
-  magCal.radX = (int16_t)rx;
-  magCal.radY = (int16_t)ry;
-  magCal.mountDeg = mount;
+  magCal.mount = mount;
+  magCal.offA = (int16_t)(((int32_t)magRun.hi[a] + magRun.lo[a]) / 2);
+  magCal.offB = (int16_t)(((int32_t)magRun.hi[b] + magRun.lo[b]) / 2);
+  magCal.radA = (int16_t)rad[a];
+  magCal.radB = (int16_t)rad[b];
+  magCal.mountDeg = deg;
   magValid = false;                                        // restart the filter in the new scale
   return true;
 }
@@ -874,15 +925,16 @@ static void pollCompass() {
   if (now - magPollMs < MAG_POLL_MS) return;
   magPollMs = now;
 
-  int16_t x, y;
-  if (magRead(x, y)) {
+  int16_t v[3];
+  if (magRead(v)) {
     magDataMs = now;
-    if (magRun.active) magCalAdd(x, y);
-    float fx = x, fy = y;
+    if (magRun.active) magCalAdd(v);
+    float fx = v[0], fy = v[1];
     if (magCalValid()) {
-      fx = (float)(x - magCal.offX) / magCal.radX;
-      fy = (float)(y - magCal.offY) / magCal.radY;
-      if (magCal.mirror) fy = -fy;
+      const uint8_t *axes = MAG_PAIR[magCal.mount >> 1];
+      fx = (float)(v[axes[0]] - magCal.offA) / magCal.radA;
+      fy = (float)(v[axes[1]] - magCal.offB) / magCal.radB;
+      if (magCal.mount & MAG_MIRROR) fy = -fy;
     }
     if (!magValid) { magFx = fx; magFy = fy; magValid = true; }
     else { magFx += (fx - magFx) * MAG_FILTER; magFy += (fy - magFy) * MAG_FILTER; }
@@ -1076,8 +1128,8 @@ static void sendStatus() {
   Serial.println(fs ? 1 : 0);
 }
 
-// G -> ALL <tgtL> <tgtR> <curL> <curR> <failsafe> <mV> <mA> <over> <soc> <deg> <cal>
-// A value that is not available is sent as "-"
+// G -> ALL <tgtL> <tgtR> <curL> <curR> <failsafe> <mV> <mA> <over> <soc> <deg> <cal> <uptime>
+// Uptime in seconds since power-up (wraps after 49 days). A value that is not available is sent as "-"
 static void sendAll() {
   int16_t tl, tr; int32_t cl, cr; bool fs;
   {
@@ -1086,15 +1138,16 @@ static void sendAll() {
     cl = motL.cur_q8 / 256; cr = motR.cur_q8 / 256;
     fs = failsafe;
   }
-  char s[96];
+  char s[112];
   int n = snprintf(s, sizeof(s), "ALL %d %d %d %d %d", tl, tr, (int)cl, (int)cr, fs ? 1 : 0);
   if (batValid) n += snprintf(s + n, sizeof(s) - n, " %u %ld %d", (unsigned)batteryMv(), (long)batteryMa(), curOver ? 1 : 0);
   else          n += snprintf(s + n, sizeof(s) - n, " - - -");
   int soc = batValid ? chargePercent() : -1;
   if (soc >= 0) n += snprintf(s + n, sizeof(s) - n, " %d", soc);
   else          n += snprintf(s + n, sizeof(s) - n, " -");
-  if (magValid) snprintf(s + n, sizeof(s) - n, " %d %d", magHeading(), magCalValid() ? 1 : 0);
-  else          snprintf(s + n, sizeof(s) - n, " - -");
+  if (magValid) n += snprintf(s + n, sizeof(s) - n, " %d %d", magHeading(), magCalValid() ? 1 : 0);
+  else          n += snprintf(s + n, sizeof(s) - n, " - -");
+  snprintf(s + n, sizeof(s) - n, " %lu", (unsigned long)(millis() / 1000));
   Serial.println(s);
 }
 

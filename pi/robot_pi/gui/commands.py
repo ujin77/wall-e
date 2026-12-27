@@ -92,7 +92,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "G",
         "Усі поточні значення разом",
-        "ALL <tgtL> <tgtR> <curL> <curR> <failsafe> <mV> <mA> <over> <soc> <deg> <cal>",
+        "ALL <tgtL> <tgtR> <curL> <curR> <failsafe> <mV> <mA> <over> <soc> <deg> <cal> <uptime>",
     ),
     CommandSpec("C", "Конфігурація", "CFG <accel> <decel> <min> <max> <timeout>"),
     CommandSpec("B", "Напруга батареї", "BAT <mV> <block_mV>"),
@@ -242,7 +242,7 @@ def self_test(send: Send) -> Iterator[CheckResult]:
     yield _run(send, "V", "VER tank_fw x.y.z", lambda r: r.startswith("VER tank_fw "))
     yield _run(send, "Q", "ST ×5", lambda r: parse_fields(r, "ST", 5) is not None)
 
-    yield _run(send, "G", "ALL ×11", lambda r: r.startswith("ALL ") and len(r.split()) == 12)
+    yield _run(send, "G", "ALL ×12", lambda r: r.startswith("ALL ") and len(r.split()) == 13)
 
     cfg_res = _run(send, "C", "CFG ×5", lambda r: parse_fields(r, "CFG", 5) is not None)
     yield cfg_res
