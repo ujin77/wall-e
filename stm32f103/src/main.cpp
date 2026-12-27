@@ -44,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.8.1"
+#define FW_VERSION "0.8.2"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -129,6 +129,7 @@ static const uint32_t CHG_HOLD_MS      = 10000;   // the full and low voltages m
 static const uint16_t MAG_REC_ADDR    = 0x0040;   // calibration record in FRAM, after the settings
 static const uint32_t MAG_POLL_MS     = 50;       // how often to look for a finished measurement
 static const uint32_t MAG_LOST_MS     = 1000;     // no data this long -> ERR NODATA, search again
+static const uint32_t MAG_STUCK_MS    = 2000;     // identical raw values this long -> restart the chip
 static const uint32_t MAG_PROBE_MS    = 1000;     // search period while the module is missing
 static const uint32_t MAG_CAL_MS      = 30000;    // H CAL: turn the tank clockwise during this time
 static const float    MAG_FILTER      = 0.25f;    // IIR alpha per measurement -> tau ~0.2 s
@@ -758,6 +759,9 @@ static MagCal   magCal;                // valid only if magCalValid()
 static MagChip  magChip = MAG_NONE;
 static bool     magValid;              // heading is being measured
 static uint32_t magPollMs, magDataMs;
+static int16_t  magRaw[3];             // last measurement, X Y Z
+static uint32_t magChangeMs;           // when it last differed from the one before
+static uint16_t magRestarts;           // chip restarts because of a frozen reading
 static float    magFx, magFy;          // filtered field vector, calibrated
 
 static struct {
@@ -787,20 +791,28 @@ static bool i2cWriteReg(uint8_t addr, uint8_t reg, uint8_t value) {
   return Wire.endTransmission() == 0;
 }
 
-// Check the ID and start continuous measurement
+// QMC chips: bit 7 of a control register resets the chip to standby
+static bool magSoftReset(uint8_t addr, uint8_t reg) {
+  bool ok = i2cWriteReg(addr, reg, 0x80);
+  delay(1);
+  return ok && i2cWriteReg(addr, reg, 0x00);
+}
+
+// Check the ID, bring the chip to a known state and start continuous measurement. The chip may be
+// running already: it keeps its power while the STM32 is reset or flashed.
 static bool magConfigure(MagChip chip) {
   const uint8_t a = MAG_INFO[chip].addr;
   uint8_t id[3];
   switch (chip) {
     case MAG_HMC5883L:                                     // 8 averages, 15 Hz, +-2.5 G
       return i2cReadRegs(a, 0x0A, id, 3) && id[0] == 'H' && id[1] == '4' && id[2] == '3' &&
-             i2cWriteReg(a, 0x00, 0x70) && i2cWriteReg(a, 0x01, 0x60) && i2cWriteReg(a, 0x02, 0x00);
+             i2cWriteReg(a, 0x02, 0x02) && i2cWriteReg(a, 0x00, 0x70) && i2cWriteReg(a, 0x01, 0x60) && i2cWriteReg(a, 0x02, 0x00);
     case MAG_QMC5883L:                                     // OSR 512, 50 Hz, +-8 G
       return i2cReadRegs(a, 0x0D, id, 1) && id[0] == 0xFF &&
-             i2cWriteReg(a, 0x0B, 0x01) && i2cWriteReg(a, 0x0A, 0x00) && i2cWriteReg(a, 0x09, 0x15);
+             magSoftReset(a, 0x0A) && i2cWriteReg(a, 0x0B, 0x01) && i2cWriteReg(a, 0x0A, 0x00) && i2cWriteReg(a, 0x09, 0x15);
     case MAG_QMC5883P:                                     // OSR 8 + 8, 50 Hz, +-8 G, set/reset on
       return i2cReadRegs(a, 0x00, id, 1) && id[0] == 0x80 &&
-             i2cWriteReg(a, 0x29, 0x06) && i2cWriteReg(a, 0x0B, 0x08) && i2cWriteReg(a, 0x0A, 0xC7);
+             magSoftReset(a, 0x0B) && i2cWriteReg(a, 0x29, 0x06) && i2cWriteReg(a, 0x0B, 0x08) && i2cWriteReg(a, 0x0A, 0xC7);
     default:
       return false;
   }
@@ -812,7 +824,7 @@ static void magBegin() {
   for (uint8_t c = MAG_HMC5883L; c <= MAG_QMC5883P; c++) {
     if (magConfigure((MagChip)c)) { magChip = (MagChip)c; break; }
   }
-  magPollMs = magDataMs = millis();
+  magPollMs = magDataMs = magChangeMs = millis();
 }
 
 // X, Y, Z. False = no new data, bus error or out of range.
@@ -937,6 +949,17 @@ static void pollCompass() {
   int16_t v[3];
   if (magRead(v)) {
     magDataMs = now;
+    // A working chip is never this quiet. After a dip of its supply an HMC5883L goes back to single
+    // measurements: it stops, but still reports "data ready", and the heading freezes.
+    if (memcmp(v, magRaw, sizeof(magRaw)) != 0) {
+      memcpy(magRaw, v, sizeof(magRaw));
+      magChangeMs = now;
+    } else if (now - magChangeMs >= MAG_STUCK_MS) {
+      magChangeMs = now;
+      if (magRestarts < 65535) magRestarts++;
+      if (!magConfigure(magChip)) { magChip = MAG_NONE; magValid = false; }
+      return;
+    }
     if (magRun.active) magCalAdd(v);
     float fx = v[0], fy = v[1];
     if (magCalValid()) {
@@ -1082,6 +1105,16 @@ static void handleHeading(char *p) {
     Serial.print(magHeading()); Serial.print(' ');
     Serial.print(magCalValid() ? 1 : 0); Serial.print(' ');
     Serial.println((int)magChip);
+    return;
+  }
+
+  if (parseWord(p, "RAW")) {             // H RAW -> RAW <x> <y> <z> <chip> <restarts>
+    if (!atEnd(p)) { reply("ERR ARGS"); return; }
+    if (!magValid) { reply("ERR NODATA"); return; }
+    Serial.print("RAW ");
+    for (uint8_t i = 0; i < 3; i++) { Serial.print((int)magRaw[i]); Serial.print(' '); }
+    Serial.print((int)magChip); Serial.print(' ');
+    Serial.println((int)magRestarts);
     return;
   }
 
