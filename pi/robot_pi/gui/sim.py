@@ -209,6 +209,8 @@ class SimulatedTank:
     def _compass(self, args: list[str]) -> None:
         if not args:
             return self._emit(f"HDG {self.heading} {int(self.heading_cal)} 1")
+        if args == ["RAW"]:
+            return self._emit("RAW 130 -45 -290 1 0")
         if args == ["CAL"]:  # the real one takes 30 s before the event
             self.heading_cal = True
             self._emit("OK")

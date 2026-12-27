@@ -114,6 +114,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec("B FULL", "Батарея щойно повністю заряджена", "OK"),
     CommandSpec("I", "Струм батареї", "CUR <mA> <block_mA> <over>"),
     CommandSpec("H", "Компас: курс", "HDG <deg> <cal> <chip>"),
+    CommandSpec("H RAW", "Компас: сирі покази", "RAW <x> <y> <z> <chip> <restarts>"),
     CommandSpec("H CAL", "Калібровка компаса: 30 с крутитися праворуч", "OK"),
     CommandSpec(
         "H SET {}",
