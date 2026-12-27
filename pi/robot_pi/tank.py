@@ -92,7 +92,7 @@ class Heading:
 
     deg: int  # clockwise from magnetic north, 0..359
     offset: int  # correction included in deg, see set_heading_offset()
-    chip: int  # 1 = HMC5883L, 2 = QMC5883L, 3 = QMC5883P, 4 = VCM5883L
+    chip: int  # 1 = HMC5883L, 2 = QMC5883L, 3 = QMC5883P
 
 
 @dataclass(frozen=True)
@@ -376,6 +376,10 @@ class Tank:
     def set_heading_offset(self, deg: int) -> None:
         """Degrees added to the measured heading, -359..359, + = clockwise; stored in FRAM."""
         self._ok(f"H OFS {int(deg)}")
+
+    def set_compass_flip(self, chip_down: bool) -> None:
+        """Whether the compass module lies chip down; stored in FRAM."""
+        self._ok(f"H FLIP {int(chip_down)}")
 
     def battery_calibrate(self, mv: int) -> None:
         self._ok(f"B CAL {int(mv)}")

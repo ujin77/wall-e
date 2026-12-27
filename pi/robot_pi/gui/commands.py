@@ -123,6 +123,13 @@ COMMANDS: tuple[CommandSpec, ...] = (
         "OK",
         (Arg("deg", -359, 359, 0, "°"),),
     ),
+    CommandSpec("H FLIP", "Компас чипом донизу?", "FLIP <0|1>"),
+    CommandSpec(
+        "H FLIP {}",
+        "Плата компаса: 0 чипом угору, 1 донизу",
+        "OK",
+        (Arg("flip", 0, 1, 0),),
+    ),
     CommandSpec("W", "Зберегти A/D/T у FRAM", "OK"),
     CommandSpec("W RST", "A/D/T типові + зберегти", "OK"),
     CommandSpec("F", "Стан FRAM", "FRAM <present> <valid>"),
@@ -236,7 +243,7 @@ def self_test(send: Send) -> Iterator[CheckResult]:
     """Exercise every command without moving the tank or changing its settings.
 
     Setters (A, D, T) are sent with the values read back from C, so the
-    configuration is unchanged. B CAL / B RST / B CAP / B FULL / H OFS / W are
+    configuration is unchanged. B CAL / B RST / B CAP / B FULL / H OFS / H FLIP / W are
     skipped: they write FRAM.
     """
     yield _run(send, "P", "PONG", lambda r: r == "PONG")
