@@ -114,6 +114,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec("B FULL", "Батарея щойно повністю заряджена", "OK"),
     CommandSpec("I", "Струм батареї", "CUR <mA> <block_mA> <over>"),
     CommandSpec("I2C", "Перевірка шини I2C", "I2C 100:… 400:… <addr>.<reg>=<id>/<id> …"),
+    CommandSpec("I2C 0C", "Регістри пристрою 0C (hex-адреса)", "REG <addr> <reg0> … <reg15>"),
     CommandSpec("H", "Компас: курс", "HDG <deg> <ofs> <chip>"),
     CommandSpec("H RAW", "Компас: сирі покази", "RAW <x> <y> <z> <chip> <restarts>"),
     CommandSpec(

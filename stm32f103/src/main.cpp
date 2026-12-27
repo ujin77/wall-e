@@ -44,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.9.1"
+#define FW_VERSION "0.9.2"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -890,7 +890,7 @@ static void setupI2c() {
 }
 
 // ---------------------------------------------------------------------------
-// I2C diagnostics: command I2C
+// I2C diagnostics: commands I2C and I2C <addr>
 // ---------------------------------------------------------------------------
 // Which addresses answer, and what the ID registers of the INA226 and the compass chips return, at
 // 100 kHz and at the working speed. Tells apart a module that is silent, one that answers with a
@@ -956,6 +956,21 @@ static void sendI2cScan() {
   char s[24];
   for (uint8_t i = 0; i < I2C_ID_COUNT; i++) {
     snprintf(s, sizeof(s), " %02X.%02X=%s/%s", I2C_IDS[i].addr, I2C_IDS[i].reg, id[0][i], id[1][i]);
+    Serial.print(s);
+  }
+  Serial.println("");
+}
+
+// REG <addr> <register 0> ... <register 15> in hex, "-" = not read. One register per transfer: not
+// every chip advances the register number by itself.
+static void sendI2cRegs(uint8_t addr) {
+  char s[8];
+  snprintf(s, sizeof(s), "REG %02X", addr);
+  Serial.print(s);
+  for (uint8_t reg = 0; reg < 16; reg++) {
+    uint8_t v;
+    if (i2cReadRegs(addr, reg, &v, 1)) snprintf(s, sizeof(s), " %02X", v);
+    else                               snprintf(s, sizeof(s), " -");
     Serial.print(s);
   }
   Serial.println("");
@@ -1303,8 +1318,16 @@ static void handleLine(char *line) {
       handleBattery(p);
       return;
 
-    case 'I':  // battery current: I | bus diagnostics: I2C
-      if (p[0] == '2' && p[1] == 'C' && atEnd(p + 2)) {
+    case 'I':  // battery current: I | bus diagnostics: I2C | I2C <addr, hex>
+      if (p[0] == '2' && p[1] == 'C' && (p[2] == '\0' || p[2] == ' ' || p[2] == '\t')) {
+        p += 2;
+        bool scan = atEnd(p);
+        if (!scan) {
+          char *end;
+          a = strtol(p, &end, 16);
+          if (end == p || !atEnd(end)) { reply("ERR ARGS"); return; }
+          if (a < 0x08 || a > 0x77) { reply("ERR RANGE"); return; }
+        }
         bool moving;
         {
           IrqLock lock;
@@ -1312,7 +1335,8 @@ static void handleLine(char *line) {
         }
         if (moving) { reply("ERR BUSY"); return; }           // the scan holds up X for up to 1 s
         touchHost();
-        sendI2cScan();
+        if (scan) sendI2cScan();
+        else      sendI2cRegs((uint8_t)a);
         return;
       }
       if (!atEnd(p)) { reply("ERR ARGS"); return; }
