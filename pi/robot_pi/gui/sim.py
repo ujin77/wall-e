@@ -169,6 +169,13 @@ class SimulatedTank:
             return self._emit(f"VER tank_fw {SIM_VERSION}")
         if cmd == "B":
             return self._battery(args)
+        if cmd == "I2C":
+            if any(self.target) or any(self.current):
+                return self._emit("ERR BUSY")
+            return self._emit(
+                "I2C 100:1E,3C,40,50 400:1E,3C,40,50 40.FE=5449/5449 40.FF=2260/2260"
+                " 1E.0A=483433/483433 0D.0D=-/- 2C.00=-/-"
+            )
         if cmd == "I":
             if args:
                 return self._emit("ERR ARGS")

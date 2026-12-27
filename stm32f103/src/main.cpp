@@ -44,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.9.0"
+#define FW_VERSION "0.9.1"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -124,6 +124,8 @@ static const uint16_t CHG_RISE_MV      = 100;     // ... and this far above the 
 static const uint16_t CHG_LOW_MV       = 12000;   // at a light load -> at most 10 % left
 static const int32_t  CHG_LIGHT_MA     = 2000;
 static const uint32_t CHG_HOLD_MS      = 10000;   // the full and low voltages must last this long
+
+static const uint32_t I2C_HZ = 400000;            // working speed of I2C1
 
 // Compass
 static const uint16_t MAG_REC_ADDR    = 0x0040;   // heading correction record in FRAM, after the settings
@@ -884,7 +886,79 @@ static void setupI2c() {
   Wire.setSCL(I2C_SCL_PIN);
   Wire.setSDA(I2C_SDA_PIN);
   Wire.begin();
-  Wire.setClock(400000);               // FRAM: up to 1 MHz, the other modules: 400 kHz
+  Wire.setClock(I2C_HZ);               // FRAM: up to 1 MHz, the other modules: 400 kHz
+}
+
+// ---------------------------------------------------------------------------
+// I2C diagnostics: command I2C
+// ---------------------------------------------------------------------------
+// Which addresses answer, and what the ID registers of the INA226 and the compass chips return, at
+// 100 kHz and at the working speed. Tells apart a module that is silent, one that answers with a
+// foreign ID and one that fails only at 400 kHz because of slow edges.
+
+static const uint8_t  I2C_SCAN_PASSES = 4;
+static const uint32_t I2C_SCAN_MS     = 300;   // limit per speed: a jammed bus makes every probe time out
+
+struct I2cId { uint8_t addr, reg, len; };
+static const I2cId I2C_IDS[] = {
+  {INA_I2C_ADDR, INA_REG_MFR_ID, 2},   // 5449
+  {INA_I2C_ADDR, INA_REG_DIE_ID, 2},   // 226x
+  {0x1E, 0x0A, 3},                     // HMC5883L: 483433
+  {0x0D, 0x0D, 1},                     // QMC5883L: FF
+  {0x2C, 0x00, 1},                     // QMC5883P: 80
+};
+static const uint8_t I2C_ID_COUNT = sizeof(I2C_IDS) / sizeof(I2C_IDS[0]);
+
+static void i2cSetSpeed(uint32_t hz) {
+  delay(1);                            // let the last STOP finish, setClock() resets the peripheral
+  Wire.setClock(hz);
+}
+
+// Prints " <kHz>:<addr>,<addr>..." in hex. addr/n = answered only n times out of I2C_SCAN_PASSES
+static void i2cScan(uint32_t hz) {
+  char s[12];
+  snprintf(s, sizeof(s), " %u:", (unsigned)(hz / 1000));
+  Serial.print(s);
+  uint32_t start = millis();
+  bool any = false;
+  for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+    uint8_t hits = 0;
+    for (uint8_t i = 0; i < I2C_SCAN_PASSES; i++) {
+      if (millis() - start >= I2C_SCAN_MS) { Serial.print(any ? ",BUSY" : "BUSY"); return; }
+      if (i2cProbe(addr)) hits++;
+    }
+    if (!hits) continue;
+    if (hits == I2C_SCAN_PASSES) snprintf(s, sizeof(s), "%s%02X", any ? "," : "", addr);
+    else                         snprintf(s, sizeof(s), "%s%02X/%u", any ? "," : "", addr, hits);
+    Serial.print(s);
+    any = true;
+  }
+  if (!any) Serial.print('-');
+}
+
+// Hex digits of an ID register, "-" if it cannot be read
+static void i2cReadId(const I2cId &id, char *out) {
+  uint8_t d[3];
+  if (!i2cReadRegs(id.addr, id.reg, d, id.len)) { strcpy(out, "-"); return; }
+  for (uint8_t i = 0; i < id.len; i++) snprintf(out + 2 * i, 3, "%02X", d[i]);
+}
+
+// I2C 100:<addresses> 400:<addresses> <addr>.<reg>=<ID at 100 kHz>/<ID at 400 kHz> ...
+static void sendI2cScan() {
+  char id[2][I2C_ID_COUNT][7];
+  Serial.print("I2C");
+  for (uint8_t k = 0; k < 2; k++) {
+    uint32_t hz = k ? I2C_HZ : 100000;
+    i2cSetSpeed(hz);
+    i2cScan(hz);
+    for (uint8_t i = 0; i < I2C_ID_COUNT; i++) i2cReadId(I2C_IDS[i], id[k][i]);
+  }
+  char s[24];
+  for (uint8_t i = 0; i < I2C_ID_COUNT; i++) {
+    snprintf(s, sizeof(s), " %02X.%02X=%s/%s", I2C_IDS[i].addr, I2C_IDS[i].reg, id[0][i], id[1][i]);
+    Serial.print(s);
+  }
+  Serial.println("");
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,7 +1303,18 @@ static void handleLine(char *line) {
       handleBattery(p);
       return;
 
-    case 'I':  // battery current
+    case 'I':  // battery current: I | bus diagnostics: I2C
+      if (p[0] == '2' && p[1] == 'C' && atEnd(p + 2)) {
+        bool moving;
+        {
+          IrqLock lock;
+          moving = motL.target || motR.target || motL.cur_q8 || motR.cur_q8;
+        }
+        if (moving) { reply("ERR BUSY"); return; }           // the scan holds up X for up to 1 s
+        touchHost();
+        sendI2cScan();
+        return;
+      }
       if (!atEnd(p)) { reply("ERR ARGS"); return; }
       touchHost();
       sendCurrent();
