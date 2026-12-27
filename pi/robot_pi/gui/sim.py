@@ -31,6 +31,8 @@ class SimulatedTank:
         self.scale = self.nominal = 12500
         self.fram: dict[str, int] | None = None  # saved record; None = blank chip
         self.fram_present = True
+        self.heading = 45
+        self.heading_cal = False
         self._last_cmd = self._last_tick = time.monotonic()
         self._emit(f"EV BOOT tank_fw {SIM_VERSION}")
 
@@ -161,6 +163,8 @@ class SimulatedTank:
                 return self._emit("ERR NODATA")
             ma = 350 + int(sum(abs(c) for c in self.current))  # idle + ~1 A per track at 100 %
             return self._emit(f"CUR {ma} {ma + 12} 0")
+        if cmd == "H":
+            return self._compass(args)
         if cmd == "F":
             if args:
                 return self._emit("ERR ARGS")
@@ -188,6 +192,26 @@ class SimulatedTank:
         elif args:
             return self._emit("ERR ARGS")
         self._store()
+
+    def _compass(self, args: list[str]) -> None:
+        if not args:
+            return self._emit(f"HDG {self.heading} {int(self.heading_cal)} 1")
+        if args == ["CAL"]:  # the real one takes 30 s before the event
+            self.heading_cal = True
+            self._emit("OK")
+            return self._emit("EV HCAL OK")
+        if args == ["RST"]:
+            self.heading_cal = False
+            return self._emit("OK")
+        if args[0] == "SET" and len(args) == 2 and args[1].lstrip("-").isdigit():
+            deg = int(args[1])
+            if not 0 <= deg <= 359:
+                return self._emit("ERR RANGE")
+            if not self.heading_cal:
+                return self._emit("ERR NOCAL")
+            self.heading = deg
+            return self._emit("OK")
+        self._emit("ERR ARGS")
 
     def _battery(self, args: list[str]) -> None:
         sub = args[0].upper() if args else ""

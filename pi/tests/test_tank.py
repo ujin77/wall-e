@@ -93,6 +93,12 @@ def test_config_and_battery():
     assert b.volts == pytest.approx(13.284)
 
 
+def test_heading():
+    tank, _ = make({"H": ["HDG 215 1 2"]})
+    h = tank.heading()
+    assert (h.deg, h.calibrated, h.chip) == (215, True, 2)
+
+
 def test_current():
     tank, _ = make({"I": ["CUR -8190 8191 1"]})
     c = tank.current()

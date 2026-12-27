@@ -78,6 +78,15 @@ class Current:
 
 
 @dataclass(frozen=True)
+class Heading:
+    """Compass, reply to H."""
+
+    deg: int  # clockwise from magnetic north, 0..359
+    calibrated: bool  # False: the value is not to be trusted
+    chip: int  # 1 = HMC5883L, 2 = QMC5883L, 3 = QMC5883P
+
+
+@dataclass(frozen=True)
 class Storage:
     """Settings storage (FRAM) state, reply to F."""
 
@@ -297,6 +306,10 @@ class Tank:
     def current(self) -> Current:
         ma, block_ma, over = _ints(self.command("I"), "CUR", 3)
         return Current(ma, block_ma, bool(over))
+
+    def heading(self) -> Heading:
+        deg, cal, chip = _ints(self.command("H"), "HDG", 3)
+        return Heading(deg, bool(cal), chip)
 
     def battery_calibrate(self, mv: int) -> None:
         self._ok(f"B CAL {int(mv)}")

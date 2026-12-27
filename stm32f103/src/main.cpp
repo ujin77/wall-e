@@ -3,8 +3,9 @@
 // Drivers: 2x BTS7960 (IBT-2), motors: 2x GB37-3540 (no encoders)
 // Host   : Raspberry Pi over USART1 (PA9 TX, PA10 RX), 115200 8N1,
 //          line-based ASCII protocol (see docs/protocol.md). The board's USB is not used.
-// Display: SSD1306 128x64 I2C status screen (optional, auto-detected)
+// Display: SH1107 128x128 1.5" I2C status screen, GME128128-01-IIC (optional, auto-detected)
 // Battery: INA226 I2C voltage + current monitor (addr 0x40) on the same bus
+// Compass: HMC5883L module on the same bus (QMC5883L / QMC5883P clones are detected too)
 // Storage: MB85RC256V I2C FRAM (32 KB, addr 0x50) on the same bus: calibration + settings
 //
 // Arduino IDE, Tools:
@@ -19,7 +20,7 @@
 //   PA6  TIM3_CH1  LEFT  RPWM        PB12  LEFT  R_EN + L_EN
 //   PA7  TIM3_CH2  LEFT  LPWM        PB13  RIGHT R_EN + L_EN
 //   PB0  TIM3_CH3  RIGHT RPWM        PA0   free
-//   PB1  TIM3_CH4  RIGHT LPWM        PB6/PB7  I2C1 SCL/SDA (OLED, FRAM, INA226)
+//   PB1  TIM3_CH4  RIGHT LPWM        PB6/PB7  I2C1 SCL/SDA (OLED, FRAM, INA226, compass)
 //   PC13 onboard LED (active low)    PA9/PA10 USART1 TX/RX (host)
 //
 // Timer usage:
@@ -34,14 +35,16 @@
 //   - B SCL reports the voltage scale in 0.1 uV per INA226 LSB (nominal 12500 = 1.25 mV).
 //   - EV NOFRAM follows EV BOOT when the FRAM does not answer; F reports the storage state.
 //   - EV NOINA follows EV BOOT when the INA226 does not answer (B and I give ERR NODATA).
+//   - EV NOMAG follows EV BOOT when no compass chip answers (H gives ERR NODATA).
 
 #include <Arduino.h>
 #include <Wire.h>
 #include <U8g2lib.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.5.0"
+#define FW_VERSION "0.6.0"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -62,7 +65,7 @@ static const PinName  PIN_R_LPWM   = PB_1_ALT1;  // TIM3_CH4
 static const uint32_t PIN_EN_LEFT  = PB12;
 static const uint32_t PIN_EN_RIGHT = PB13;
 static const uint32_t STATUS_LED_PIN = PC13;       // active low
-static const uint32_t I2C_SCL_PIN  = PB6;         // I2C1: OLED + FRAM + INA226
+static const uint32_t I2C_SCL_PIN  = PB6;         // I2C1: OLED + FRAM + INA226 + compass
 static const uint32_t I2C_SDA_PIN  = PB7;
 
 // Motors on a tank are mounted mirrored: flip one so that +speed means "forward" for both
@@ -100,9 +103,17 @@ static const uint16_t BAT_K_NOMINAL    = 12500;
 static const uint8_t  FRAM_I2C_ADDR = 0x50;
 static const uint16_t FRAM_REC_ADDR = 0x0000;
 
+// Compass. Without a calibration the heading assumes the X arrow on the module points forward.
+static const uint16_t MAG_REC_ADDR    = 0x0040;   // calibration record in FRAM, after the settings
+static const uint32_t MAG_POLL_MS     = 50;       // how often to look for a finished measurement
+static const uint32_t MAG_LOST_MS     = 1000;     // no data this long -> ERR NODATA, search again
+static const uint32_t MAG_PROBE_MS    = 1000;     // search period while the module is missing
+static const uint32_t MAG_CAL_MS      = 30000;    // H CAL: turn the tank clockwise during this time
+static const float    MAG_FILTER      = 0.25f;    // IIR alpha per measurement -> tau ~0.2 s
+
 // OLED
 static const uint32_t OLED_FRAME_MS = 200;        // new frame every 200 ms, sent one row per loop pass
-static const uint32_t OLED_VERSION_MS = 3000;     // show the firmware version this long after power-up
+static const uint8_t  OLED_CONTRAST = 128;        // 0..255, SH1107 power-up default (U8g2 sets a dim 47)
 static const uint32_t LINK_TIMEOUT_MS = 1000;     // "LINK" on screen if the host spoke within this time
 
 // The host link is USART1. With USB CDC enabled the core maps Serial to the USB port instead.
@@ -499,11 +510,242 @@ static bool saveSettings() {
   return ok;
 }
 
+// ---------------------------------------------------------------------------
+// Compass on I2C1, polled from loop()
+// ---------------------------------------------------------------------------
+// Modules marked HMC5883L are often fitted with a QMC5883L or QMC5883P: other address, registers
+// and byte order. The chip is found by address and ID.
+//
+// Seen from above with X forward and Y left, the horizontal field vector turns counterclockwise
+// when the tank turns clockwise, so heading = atan2(y, x). The steel hull shifts and stretches the
+// circle that the vector draws; H CAL measures its center and radii over a few full turns. The
+// direction of the turn also tells whether Y is mirrored (module upside down, or clone axes).
+// No tilt compensation: the heading is right on level ground only.
+
+enum MagChip : uint8_t { MAG_NONE = 0, MAG_HMC5883L = 1, MAG_QMC5883L = 2, MAG_QMC5883P = 3 };
+
+struct MagInfo {
+  uint8_t  addr;
+  uint8_t  statusReg;    // bit 0 = data ready in all three chips
+  uint8_t  dataReg;
+  uint16_t lsbPerGauss;  // in the range set by magConfigure()
+};
+static const MagInfo MAG_INFO[] = {
+  {0x00, 0x00, 0x00, 1},
+  {0x1E, 0x09, 0x03, 660},     // HMC5883L, +-2.5 G
+  {0x0D, 0x06, 0x00, 3000},    // QMC5883L, +-8 G
+  {0x2C, 0x09, 0x01, 3750},    // QMC5883P, +-8 G
+};
+
+static const uint32_t MAG_MAGIC   = 0x43474D57;    // bytes "WMGC" in FRAM
+static const uint8_t  MAG_VERSION = 1;
+
+struct __attribute__((packed)) MagCal {
+  uint32_t magic;
+  uint8_t  version;
+  uint8_t  size;
+  uint8_t  chip;         // MagChip the values belong to (raw units differ)
+  uint8_t  mirror;       // 1 = Y points right
+  int16_t  offX, offY;   // center of the circle, raw units
+  int16_t  radX, radY;   // radii, raw units
+  int16_t  mountDeg;     // added to the measured angle, 0..359 (H SET)
+  uint16_t crc;          // CRC-16/CCITT-FALSE over all bytes above
+};
+static_assert(sizeof(MagCal) + 2 <= 32, "compass record too large for one I2C write");
+
+static MagCal   magCal;                // valid only if magCalValid()
+static MagChip  magChip = MAG_NONE;
+static bool     magValid;              // heading is being measured
+static uint32_t magPollMs, magDataMs;
+static float    magFx, magFy;          // filtered field vector, calibrated
+
+static struct {
+  bool     active;
+  bool     any;                        // first sample taken
+  uint32_t startMs;
+  int16_t  minX, maxX, minY, maxY;
+  int16_t  firstX, firstY, lastX, lastY;
+  int64_t  area2;                      // twice the signed area swept, > 0 = counterclockwise
+} magRun;
+
+static bool magCalValid() { return magCal.magic == MAG_MAGIC && magCal.chip == magChip; }
+
+static bool i2cReadRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;      // repeated start
+  if (Wire.requestFrom(addr, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) buf[i] = (uint8_t)Wire.read();
+  return true;
+}
+
+static bool i2cWriteReg(uint8_t addr, uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+// Check the ID and start continuous measurement
+static bool magConfigure(MagChip chip) {
+  const uint8_t a = MAG_INFO[chip].addr;
+  uint8_t id[3];
+  switch (chip) {
+    case MAG_HMC5883L:                                     // 8 averages, 15 Hz, +-2.5 G
+      return i2cReadRegs(a, 0x0A, id, 3) && id[0] == 'H' && id[1] == '4' && id[2] == '3' &&
+             i2cWriteReg(a, 0x00, 0x70) && i2cWriteReg(a, 0x01, 0x60) && i2cWriteReg(a, 0x02, 0x00);
+    case MAG_QMC5883L:                                     // OSR 512, 50 Hz, +-8 G
+      return i2cReadRegs(a, 0x0D, id, 1) && id[0] == 0xFF &&
+             i2cWriteReg(a, 0x0B, 0x01) && i2cWriteReg(a, 0x0A, 0x00) && i2cWriteReg(a, 0x09, 0x15);
+    case MAG_QMC5883P:                                     // OSR 8 + 8, 50 Hz, +-8 G, set/reset on
+      return i2cReadRegs(a, 0x00, id, 1) && id[0] == 0x80 &&
+             i2cWriteReg(a, 0x29, 0x06) && i2cWriteReg(a, 0x0B, 0x08) && i2cWriteReg(a, 0x0A, 0xC7);
+    default:
+      return false;
+  }
+}
+
+static void magBegin() {
+  magChip = MAG_NONE;
+  magValid = false;
+  for (uint8_t c = MAG_HMC5883L; c <= MAG_QMC5883P; c++) {
+    if (magConfigure((MagChip)c)) { magChip = (MagChip)c; break; }
+  }
+  magPollMs = magDataMs = millis();
+}
+
+// Horizontal axes only. False = no new data, bus error or out of range.
+static bool magRead(int16_t &x, int16_t &y) {
+  const MagInfo &m = MAG_INFO[magChip];
+  uint8_t st, d[6];
+  if (!i2cReadRegs(m.addr, m.statusReg, &st, 1) || !(st & 0x01)) return false;
+  if (!i2cReadRegs(m.addr, m.dataReg, d, 6)) return false;
+  if (magChip == MAG_HMC5883L) {                           // big endian, order X Z Y
+    x = (int16_t)((d[0] << 8) | d[1]);
+    y = (int16_t)((d[4] << 8) | d[5]);
+    return x != -4096 && y != -4096;                       // -4096 = overflow
+  }
+  x = (int16_t)((d[1] << 8) | d[0]);                       // little endian, order X Y Z
+  y = (int16_t)((d[3] << 8) | d[2]);
+  return !(st & 0x02);                                     // overflow flag
+}
+
+static void magLoadCal() {
+  MagCal c;
+  if (framPresent && framRead(MAG_REC_ADDR, reinterpret_cast<uint8_t *>(&c), sizeof(c)) &&
+      c.magic == MAG_MAGIC && c.version == MAG_VERSION && c.size == sizeof(c) &&
+      c.crc == crc16(reinterpret_cast<const uint8_t *>(&c), offsetof(MagCal, crc)) &&
+      c.radX > 0 && c.radY > 0 && c.mountDeg >= 0 && c.mountDeg < 360) {
+    magCal = c;
+  }
+}
+
+static bool magSaveCal() {
+  if (!framPresent) framPresent = i2cProbe(FRAM_I2C_ADDR);
+  if (!framPresent) return false;
+  magCal.crc = crc16(reinterpret_cast<const uint8_t *>(&magCal), offsetof(MagCal, crc));
+  MagCal check;
+  return framWrite(MAG_REC_ADDR, reinterpret_cast<const uint8_t *>(&magCal), sizeof(magCal)) &&
+         framRead(MAG_REC_ADDR, reinterpret_cast<uint8_t *>(&check), sizeof(check)) &&
+         memcmp(&check, &magCal, sizeof(check)) == 0;
+}
+
+// Degrees clockwise from magnetic north, 0..359
+static int magHeading() {
+  int deg = (int)lroundf(atan2f(magFy, magFx) * 57.29578f);
+  if (magCalValid()) deg += magCal.mountDeg;
+  return ((deg % 360) + 360) % 360;
+}
+
+static void magCalStart() {
+  memset(&magRun, 0, sizeof(magRun));
+  magRun.active = true;
+  magRun.startMs = millis();
+}
+
+static void magCalAdd(int16_t x, int16_t y) {
+  if (!magRun.any) {
+    magRun.any = true;
+    magRun.minX = magRun.maxX = magRun.firstX = x;
+    magRun.minY = magRun.maxY = magRun.firstY = y;
+  } else {
+    if (x < magRun.minX) magRun.minX = x;
+    if (x > magRun.maxX) magRun.maxX = x;
+    if (y < magRun.minY) magRun.minY = y;
+    if (y > magRun.maxY) magRun.maxY = y;
+    magRun.area2 += (int64_t)magRun.lastX * y - (int64_t)x * magRun.lastY;
+  }
+  magRun.lastX = x;
+  magRun.lastY = y;
+}
+
+// Accept the run if it looks like at least one full turn in one direction
+static bool magCalFinish() {
+  magRun.active = false;
+  if (!magRun.any || magChip == MAG_NONE) return false;
+  int32_t rx = ((int32_t)magRun.maxX - magRun.minX) / 2;
+  int32_t ry = ((int32_t)magRun.maxY - magRun.minY) / 2;
+  int32_t least = MAG_INFO[magChip].lsbPerGauss / 20;      // 0.05 G; the Earth gives ~0.2 G
+  if (rx < least || ry < least || rx > 2 * ry || ry > 2 * rx) return false;
+  int64_t a2 = magRun.area2 + (int64_t)magRun.lastX * magRun.firstY -
+               (int64_t)magRun.firstX * magRun.lastY;      // close the curve
+  float turns = (float)a2 / (6.2831853f * (float)rx * (float)ry);
+  if (fabsf(turns) < 0.8f) return false;
+
+  uint8_t mirror = turns < 0;
+  int16_t mount = magCalValid() && magCal.mirror == mirror ? magCal.mountDeg : 0;
+  memset(&magCal, 0, sizeof(magCal));
+  magCal.magic = MAG_MAGIC;
+  magCal.version = MAG_VERSION;
+  magCal.size = sizeof(magCal);
+  magCal.chip = magChip;
+  magCal.mirror = mirror;
+  magCal.offX = (int16_t)(((int32_t)magRun.maxX + magRun.minX) / 2);
+  magCal.offY = (int16_t)(((int32_t)magRun.maxY + magRun.minY) / 2);
+  magCal.radX = (int16_t)rx;
+  magCal.radY = (int16_t)ry;
+  magCal.mountDeg = mount;
+  magValid = false;                                        // restart the filter in the new scale
+  return true;
+}
+
+static void pollCompass() {
+  uint32_t now = millis();
+  if (magRun.active && now - magRun.startMs >= MAG_CAL_MS) {
+    if (!magCalFinish())    Serial.println("EV HCAL FAIL");
+    else if (magSaveCal())  Serial.println("EV HCAL OK");
+    else                    Serial.println("EV HCAL NOFRAM");   // works until power-off
+  }
+  if (magChip == MAG_NONE) {
+    if (now - magPollMs >= MAG_PROBE_MS) magBegin();
+    return;
+  }
+  if (now - magPollMs < MAG_POLL_MS) return;
+  magPollMs = now;
+
+  int16_t x, y;
+  if (magRead(x, y)) {
+    magDataMs = now;
+    if (magRun.active) magCalAdd(x, y);
+    float fx = x, fy = y;
+    if (magCalValid()) {
+      fx = (float)(x - magCal.offX) / magCal.radX;
+      fy = (float)(y - magCal.offY) / magCal.radY;
+      if (magCal.mirror) fy = -fy;
+    }
+    if (!magValid) { magFx = fx; magFy = fy; magValid = true; }
+    else { magFx += (fx - magFx) * MAG_FILTER; magFy += (fy - magFy) * MAG_FILTER; }
+  } else if (now - magDataMs >= MAG_LOST_MS) {
+    magChip = MAG_NONE;
+    magValid = false;
+  }
+}
+
 static void setupI2c() {
   Wire.setSCL(I2C_SCL_PIN);
   Wire.setSDA(I2C_SDA_PIN);
   Wire.begin();
-  Wire.setClock(400000);               // FRAM: up to 1 MHz, SSD1306 and INA226: 400 kHz
+  Wire.setClock(400000);               // FRAM: up to 1 MHz, the other modules: 400 kHz
 }
 
 // ---------------------------------------------------------------------------
@@ -596,6 +838,47 @@ static void sendCurrent() {              // I -> CUR <filtered_mA> <last_block_m
   Serial.print((long)batteryMa()); Serial.print(' ');
   Serial.print((long)curLastBlockMa); Serial.print(' ');
   Serial.println(curOver ? 1 : 0);
+}
+
+static void handleHeading(char *p) {
+  if (atEnd(p)) {                        // H -> HDG <deg> <calibrated> <chip>
+    if (!magValid) { reply("ERR NODATA"); return; }
+    Serial.print("HDG ");
+    Serial.print(magHeading()); Serial.print(' ');
+    Serial.print(magCalValid() ? 1 : 0); Serial.print(' ');
+    Serial.println((int)magChip);
+    return;
+  }
+
+  long deg;
+  if (parseWord(p, "CAL")) {             // H CAL : collect for MAG_CAL_MS, then EV HCAL ...
+    if (!atEnd(p)) { reply("ERR ARGS"); return; }
+    if (!magValid) { reply("ERR NODATA"); return; }
+    magCalStart();
+    reply("OK");
+    return;
+  }
+
+  if (parseWord(p, "SET")) {             // H SET <deg> : the tank points there now
+    if (!parseLong(p, deg) || !atEnd(p)) { reply("ERR ARGS"); return; }
+    if (deg < 0 || deg > 359) { reply("ERR RANGE"); return; }
+    if (!magValid) { reply("ERR NODATA"); return; }
+    if (!magCalValid()) { reply("ERR NOCAL"); return; }
+    magCal.mountDeg = (int16_t)((magCal.mountDeg + deg - magHeading() + 720) % 360);
+    reply(magSaveCal() ? "OK" : "ERR FRAM");
+    return;
+  }
+
+  if (parseWord(p, "RST")) {             // H RST : forget the calibration
+    if (!atEnd(p)) { reply("ERR ARGS"); return; }
+    memset(&magCal, 0, sizeof(magCal));
+    magRun.active = false;
+    magValid = false;
+    reply(magSaveCal() ? "OK" : "ERR FRAM");
+    return;
+  }
+
+  reply("ERR ARGS");
 }
 
 static void touchHost() {
@@ -770,6 +1053,11 @@ static void handleLine(char *line) {
       sendCurrent();
       return;
 
+    case 'H':  // compass: H | H CAL | H SET <deg> | H RST
+      touchHost();
+      handleHeading(p);
+      return;
+
     case 'W':  // save settings: W | W RST
       touchHost();
       handleSave(p);
@@ -821,9 +1109,12 @@ static void pollSerial() {
 // OLED status screen
 // ---------------------------------------------------------------------------
 
-static U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+// The SEEED variant has column offset 0, which the GME128128 panel needs. The plain
+// U8G2_SH1107_128X128 starts at column 96 and shows the picture shifted sideways.
+static U8G2_SH1107_SEEED_128X128_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+static const uint8_t OLED_ROWS = 16;   // 8-pixel tile rows
 static bool    oledPresent;
-static uint8_t oledRow = 8;            // next tile row to send, 8 = frame complete
+static uint8_t oledRow = OLED_ROWS;    // next tile row to send, OLED_ROWS = frame complete
 static uint32_t oledFrameMs;
 
 // I2C is already up (setupI2c())
@@ -836,20 +1127,65 @@ static void setupOled() {
   oled.setI2CAddress(addr << 1);       // U8g2 expects the 8-bit address
   oled.setBusClock(400000);
   oled.begin();
+  oled.setContrast(OLED_CONTRAST);
   oledPresent = true;
 }
 
-// Horizontal speed bar: filled from the center for the current speed, tick for the target
-static void drawBar(int y, const char *label, int cur, int tgt) {
-  const int x0 = 9, w = 119, h = 9, cx = x0 + w / 2, half = w / 2 - 1;
-  oled.drawStr(0, y + 8, label);
-  oled.drawFrame(x0, y, w, h);
+static void drawRight(int y, const char *str) {
+  oled.drawStr(128 - oled.getStrWidth(str), y, str);
+}
+
+// One track, 27 px high: label and current speed, below them a full-width bar filled from the
+// center for the current speed, with a marker above it for the target
+static void drawTrack(int y, const char *label, int cur, int tgt) {
+  const int w = 127, h = 10, cx = w / 2, half = w / 2 - 1, by = y + 14;
+  char s[12];
+  oled.drawStr(0, y + 9, label);
+  snprintf(s, sizeof(s), "%+d", cur);
+  drawRight(y + 9, s);
+  oled.drawFrame(0, by, w, h);
   int len = cur * half / SPEED_MAX;
-  if (len > 0)      oled.drawBox(cx, y + 2, len, h - 4);
-  else if (len < 0) oled.drawBox(cx + len, y + 2, -len, h - 4);
-  oled.drawVLine(cx, y - 1, h + 2);                          // zero mark
+  if (len > 0)      oled.drawBox(cx, by + 2, len, h - 4);
+  else if (len < 0) oled.drawBox(cx + len, by + 2, -len, h - 4);
+  oled.drawVLine(cx, by - 1, h + 2);                         // zero mark
   int tx = cx + tgt * half / SPEED_MAX;
-  oled.drawBox(tx - 1, y - 3, 3, 3);                         // target marker above the bar
+  oled.drawBox(tx - 1, by - 3, 3, 3);                        // target marker above the bar
+}
+
+// North-up dial: the arrow shows where the front of the tank points
+static void drawCompass(int cx, int cy, int rad) {
+  char s[16];
+  oled.setFont(u8g2_font_6x10_tf);
+  oled.drawStr(cx - 2, cy - rad - 2, "N");
+  oled.drawCircle(cx, cy, rad);
+  oled.drawVLine(cx, cy - rad, 4);
+  oled.drawVLine(cx, cy + rad - 3, 4);
+  oled.drawHLine(cx - rad, cy, 4);
+  oled.drawHLine(cx + rad - 3, cy, 4);
+
+  if (magRun.active) {                                       // seconds left to keep turning
+    uint32_t gone = millis() - magRun.startMs;
+    snprintf(s, sizeof(s), "%lu", gone < MAG_CAL_MS ? (unsigned long)(MAG_CAL_MS - gone + 999) / 1000 : 0UL);
+    oled.drawStr(cx - oled.getStrWidth(s) / 2, cy + 4, s);
+    snprintf(s, sizeof(s), "TURN R");
+  } else if (magValid) {
+    int deg = magHeading();
+    float a = deg * 0.01745329f, sn = sinf(a), cs = cosf(a);
+    // Arrow outline for heading 0, pixels: right of / toward the front from the center
+    const int tip = rad - 5, wing = rad * 2 / 5, tail = rad / 2, notch = rad / 4;
+    auto px = [&](int r, int f) { return cx + (int)lroundf(r * cs + f * sn); };
+    auto py = [&](int r, int f) { return cy + (int)lroundf(r * sn - f * cs); };
+    int tx = px(0, tip), ty = py(0, tip), nx = px(0, -notch), ny = py(0, -notch);
+    oled.drawTriangle(tx, ty, px(-wing, -tail), py(-wing, -tail), nx, ny);
+    oled.drawTriangle(tx, ty, px(wing, -tail), py(wing, -tail), nx, ny);
+    static const char *const names[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+    if (magCalValid()) snprintf(s, sizeof(s), "%d\xB0 %s", deg, names[((deg * 2 + 45) / 90) % 8]);
+    else               snprintf(s, sizeof(s), "%d\xB0 ?", deg);   // ? = not calibrated
+  } else {
+    oled.drawStr(cx - 5, cy + 4, "--");
+    snprintf(s, sizeof(s), "NO MAG");
+  }
+  oled.drawStr(cx - oled.getStrWidth(s) / 2, cy + rad + 9, s);
 }
 
 static void drawStatus() {
@@ -861,53 +1197,55 @@ static void drawStatus() {
     fs = failsafe;
     sinceCmd = tickCount - lastCmdTick;
   }
-  char s[32];
+  char s[16];
 
   oled.clearBuffer();
   oled.setFont(u8g2_font_6x10_tf);
-  // Top left: firmware version for the first seconds, then battery current and power
-  if (batValid && millis() > OLED_VERSION_MS) {
+  oled.drawStr(0, 8, "fw " FW_VERSION);
+  drawRight(8, fs ? "FAILSAFE" : (sinceCmd < LINK_TIMEOUT_MS ? "LINK" : "NO HOST"));
+  oled.drawHLine(0, 11, 128);
+
+  // Left: battery voltage, current, power
+  if (batValid) {
+    unsigned cv = (batteryMv() + 5) / 10;                      // centivolts, rounded
+    snprintf(s, sizeof(s), "%u.%02u", cv / 100, cv % 100);
+  } else {
+    snprintf(s, sizeof(s), "--.--");
+  }
+  oled.setFont(u8g2_font_logisoso20_tn);
+  oled.drawStr(0, 35, s);
+  int x = oled.getStrWidth(s) + 2;
+  oled.setFont(u8g2_font_logisoso16_tr);
+  oled.drawStr(x, 35, "V");
+  if (batValid) {
     int32_t ma = batteryMa();
     unsigned long mag = ma < 0 ? -ma : ma;
     unsigned long ca = (mag + 5) / 10;                         // centiamps, rounded
     unsigned long w = (mag * batteryMv() / 1000 + 500) / 1000;
-    snprintf(s, sizeof(s), "%s%lu.%02luA%s%luW", ma < 0 ? "-" : "", ca / 100, ca % 100,
-             curOver ? "! " : " ", w);                         // ! = above the measuring range
+    snprintf(s, sizeof(s), "%s%lu.%02luA%s", ma < 0 ? "-" : "", ca / 100, ca % 100,
+             curOver ? "!" : "");                              // ! = above the measuring range
+    oled.drawStr(0, 56, s);
+    snprintf(s, sizeof(s), "%luW", w);
+    oled.setFont(u8g2_font_6x10_tf);
+    oled.drawStr(0, 68, s);
   } else {
-    snprintf(s, sizeof(s), "tank_fw " FW_VERSION);
+    oled.drawStr(0, 56, "--.--A");
   }
-  oled.drawStr(0, 8, s);
-  const char *link = fs ? "FAILSAFE" : (sinceCmd < LINK_TIMEOUT_MS ? "LINK" : "NO HOST");
-  oled.drawStr(128 - oled.getStrWidth(link), 8, link);
-  oled.drawHLine(0, 10, 128);
 
-  // Battery, big
-  oled.setFont(u8g2_font_logisoso16_tr);
-  if (batValid) {
-    unsigned cv = (batteryMv() + 5) / 10;   // centivolts, rounded
-    snprintf(s, sizeof(s), "%u.%02uV", cv / 100, cv % 100);
-  } else {
-    snprintf(s, sizeof(s), "--.--V");
-  }
-  oled.drawStr(0, 31, s);
+  drawCompass(103, 41, 19);
+  oled.drawHLine(0, 71, 128);
 
-  // Current speeds, small, right of the voltage
   oled.setFont(u8g2_font_6x10_tf);
-  snprintf(s, sizeof(s), "L%+5d", (int)cl);
-  oled.drawStr(128 - oled.getStrWidth(s), 20, s);
-  snprintf(s, sizeof(s), "R%+5d", (int)cr);
-  oled.drawStr(128 - oled.getStrWidth(s), 31, s);
-
-  drawBar(39, "L", (int)cl, tl);
-  drawBar(54, "R", (int)cr, tr);
+  drawTrack(74, "L", (int)cl, tl);
+  drawTrack(101, "R", (int)cr, tr);
 }
 
 // Draw a frame every OLED_FRAME_MS, then send it one 8-pixel row per call (~3 ms each)
-// so loop() never blocks for the ~25 ms a full-frame transfer takes.
+// so loop() never blocks for the ~50 ms a full-frame transfer takes.
 static void pollOled() {
   if (!oledPresent) return;
   uint32_t now = millis();
-  if (oledRow >= 8) {
+  if (oledRow >= OLED_ROWS) {
     if (now - oledFrameMs < OLED_FRAME_MS) return;
     oledFrameMs = now;
     drawStatus();
@@ -965,6 +1303,8 @@ void setup() {
   batK = stored.batK;
   applyMotionSettings();
   inaBegin();
+  magLoadCal();
+  magBegin();
   setupControlTick();
 
   // Enable both half-bridges; with 0% duty both low-sides are on -> motors braked
@@ -977,11 +1317,13 @@ void setup() {
   sendBoot();
   if (!framPresent) reply("EV NOFRAM");
   if (!inaPresent) reply("EV NOINA");
+  if (magChip == MAG_NONE) reply("EV NOMAG");
 }
 
 void loop() {
   pollSerial();
   pollBattery();
+  pollCompass();
   pollOled();
   pollLed();
 
