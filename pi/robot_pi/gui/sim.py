@@ -31,6 +31,8 @@ class SimulatedTank:
         self.scale = self.nominal = 12500
         self.fram: dict[str, int] | None = None  # saved record; None = blank chip
         self.fram_present = True
+        self.capacity = 0
+        self.full = False  # B FULL was sent
         self.heading = 45
         self.heading_cal = False
         self._last_cmd = self._last_tick = time.monotonic()
@@ -108,7 +110,7 @@ class SimulatedTank:
                 return self._emit("ERR RANGE")
             self.target, self.failsafe = v, False
             return ok()
-        if cmd in ("S", "X", "Q", "C", "P", "V") and args:
+        if cmd in ("S", "X", "Q", "G", "C", "P", "V") and args:
             return self._emit("ERR ARGS")
         self._last_cmd = time.monotonic()
         if cmd == "S":
@@ -145,6 +147,16 @@ class SimulatedTank:
             c = [int(x) for x in self.current]
             return self._emit(
                 f"ST {self.target[0]} {self.target[1]} {c[0]} {c[1]} {int(self.failsafe)}"
+            )
+        if cmd == "G":
+            c = [int(x) for x in self.current]
+            bat = "- - -"
+            if self.battery_mv is not None:
+                bat = f"{self.battery_mv} {350 + sum(abs(x) for x in c)} 0"
+            soc = "100" if self.capacity and self.full and self.battery_mv is not None else "-"
+            return self._emit(
+                f"ALL {self.target[0]} {self.target[1]} {c[0]} {c[1]} {int(self.failsafe)} "
+                f"{bat} {soc} {self.heading} {int(self.heading_cal)}"
             )
         if cmd == "C":
             return self._emit(
@@ -233,6 +245,20 @@ class SimulatedTank:
             self.scale = scale
             self.battery_mv = mv
             return self._store()
+        if sub == "SOC" and len(args) == 1:
+            pct = 100 if self.capacity and self.full else -1
+            return self._emit(f"SOC {pct} 0 {self.capacity}")
+        if sub == "FULL" and len(args) == 1:
+            self.full = True
+            return self._emit("OK" if self.fram_present else "ERR FRAM")
+        if sub == "CAP":
+            if len(args) != 2 or not args[1].lstrip("-").isdigit():
+                return self._emit("ERR ARGS")
+            mah = int(args[1])
+            if mah != 0 and not 100 <= mah <= 200000:
+                return self._emit("ERR RANGE")
+            self.capacity = mah
+            return self._emit("OK" if self.fram_present else "ERR FRAM")
         if sub in ("RST", "SCL") and len(args) == 1:
             if sub == "RST":
                 self.scale = self.nominal

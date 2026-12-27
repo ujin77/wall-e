@@ -89,6 +89,11 @@ COMMANDS: tuple[CommandSpec, ...] = (
         (Arg("ms", 0, 30000, 500, " мс"),),
     ),
     CommandSpec("Q", "Статус", "ST <tgtL> <tgtR> <curL> <curR> <failsafe>"),
+    CommandSpec(
+        "G",
+        "Усі поточні значення разом",
+        "ALL <tgtL> <tgtR> <curL> <curR> <failsafe> <mV> <mA> <over> <soc> <deg> <cal>",
+    ),
     CommandSpec("C", "Конфігурація", "CFG <accel> <decel> <min> <max> <timeout>"),
     CommandSpec("B", "Напруга батареї", "BAT <mV> <block_mV>"),
     CommandSpec(
@@ -99,6 +104,14 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec("B RST", "Скинути калібровку", "OK"),
     CommandSpec("B SCL", "Коефіцієнт калібровки", "BSCL <scale> <nominal>"),
+    CommandSpec("B SOC", "Заряд батареї", "SOC <percent> <used_mAh> <cap_mAh>"),
+    CommandSpec(
+        "B CAP {}",
+        "Ємність батареї (0 = не задано)",
+        "OK",
+        (Arg("mAh", 0, 200000, 0, " мА·год"),),
+    ),
+    CommandSpec("B FULL", "Батарея щойно повністю заряджена", "OK"),
     CommandSpec("I", "Струм батареї", "CUR <mA> <block_mA> <over>"),
     CommandSpec("H", "Компас: курс", "HDG <deg> <cal> <chip>"),
     CommandSpec("H CAL", "Калібровка компаса: 30 с крутитися праворуч", "OK"),
@@ -222,12 +235,14 @@ def self_test(send: Send) -> Iterator[CheckResult]:
     """Exercise every command without moving the tank or changing its settings.
 
     Setters (A, D, T) are sent with the values read back from C, so the
-    configuration is unchanged. B CAL / B RST / H CAL / H SET / H RST / W are
+    configuration is unchanged. B CAL / B RST / B CAP / B FULL / H CAL / H SET / H RST / W are
     skipped: they write FRAM.
     """
     yield _run(send, "P", "PONG", lambda r: r == "PONG")
     yield _run(send, "V", "VER tank_fw x.y.z", lambda r: r.startswith("VER tank_fw "))
     yield _run(send, "Q", "ST ×5", lambda r: parse_fields(r, "ST", 5) is not None)
+
+    yield _run(send, "G", "ALL ×11", lambda r: r.startswith("ALL ") and len(r.split()) == 12)
 
     cfg_res = _run(send, "C", "CFG ×5", lambda r: parse_fields(r, "CFG", 5) is not None)
     yield cfg_res
@@ -245,6 +260,7 @@ def self_test(send: Send) -> Iterator[CheckResult]:
         lambda r: parse_fields(r, "BAT", 2) is not None or r == "ERR NODATA",
     )
     yield _run(send, "B SCL", "BSCL ×2", lambda r: parse_fields(r, "BSCL", 2) is not None)
+    yield _run(send, "B SOC", "SOC ×3", lambda r: parse_fields(r, "SOC", 3) is not None)
     yield _run(
         send,
         "I",

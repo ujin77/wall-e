@@ -78,6 +78,15 @@ class Current:
 
 
 @dataclass(frozen=True)
+class Charge:
+    """State of charge, reply to B SOC."""
+
+    percent: int | None  # None: capacity not set or no known starting point yet
+    used_mah: int  # taken out since the last full charge
+    capacity_mah: int  # 0 = not set
+
+
+@dataclass(frozen=True)
 class Heading:
     """Compass, reply to H."""
 
@@ -92,6 +101,23 @@ class Storage:
 
     present: bool  # FRAM answers on I2C
     valid: bool  # FRAM holds a valid settings record (else the firmware runs on defaults)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """All live values in one reply, to G; None = not available."""
+
+    target_left: int
+    target_right: int
+    current_left: int
+    current_right: int
+    failsafe: bool
+    battery_mv: int | None
+    battery_ma: int | None
+    battery_over: bool | None
+    charge_percent: int | None
+    heading_deg: int | None
+    heading_calibrated: bool | None
 
 
 _HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?$")
@@ -297,6 +323,21 @@ class Tank:
         tl, tr, cl, cr, fs = _ints(self.command("Q"), "ST", 5)
         return Status(tl, tr, cl, cr, bool(fs))
 
+    def snapshot(self) -> Snapshot:
+        """Everything that changes while running, in one request (firmware 0.7.0)."""
+        reply = self.command("G")
+        parts = reply.split()
+        if len(parts) != 12 or parts[0] != "ALL":
+            raise ValueError(f"unexpected reply: {reply!r}")
+        v = [None if p == "-" else int(p) for p in parts[1:]]
+        if None in v[:5]:
+            raise ValueError(f"unexpected reply: {reply!r}")
+
+        def flag(x: int | None) -> bool | None:
+            return None if x is None else bool(x)
+
+        return Snapshot(*v[:4], bool(v[4]), v[5], v[6], flag(v[7]), v[8], v[9], flag(v[10]))
+
     def config(self) -> Config:
         return Config(*_ints(self.command("C"), "CFG", 5))
 
@@ -306,6 +347,17 @@ class Tank:
     def current(self) -> Current:
         ma, block_ma, over = _ints(self.command("I"), "CUR", 3)
         return Current(ma, block_ma, bool(over))
+
+    def charge(self) -> Charge:
+        pct, used, cap = _ints(self.command("B SOC"), "SOC", 3)
+        return Charge(None if pct < 0 else pct, used, cap)
+
+    def set_battery_capacity(self, mah: int) -> None:
+        """Battery capacity for the state of charge, stored in FRAM; 0 = not set."""
+        self._ok(f"B CAP {int(mah)}")
+
+    def battery_full(self) -> None:
+        self._ok("B FULL")
 
     def heading(self) -> Heading:
         deg, cal, chip = _ints(self.command("H"), "HDG", 3)

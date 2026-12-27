@@ -93,6 +93,26 @@ def test_config_and_battery():
     assert b.volts == pytest.approx(13.284)
 
 
+def test_snapshot():
+    tank, _ = make(
+        {"G": ["ALL 600 -600 450 -450 0 13420 -1840 0 78 215 1", "ALL 0 0 0 0 1 - - - - - -"]}
+    )
+    s = tank.snapshot()
+    assert (s.target_right, s.battery_ma, s.battery_over) == (-600, -1840, False)
+    assert (s.charge_percent, s.heading_deg, s.heading_calibrated) == (78, 215, True)
+    s = tank.snapshot()
+    assert s.failsafe and s.battery_mv is None and s.heading_calibrated is None
+
+
+def test_charge():
+    tank, _ = make({"B SOC": ["SOC 78 2200 10000"], "B CAP 10000": ["OK"]})
+    c = tank.charge()
+    assert (c.percent, c.used_mah, c.capacity_mah) == (78, 2200, 10000)
+    tank.set_battery_capacity(10000)
+    tank, _ = make({"B SOC": ["SOC -1 0 0"]})
+    assert tank.charge().percent is None
+
+
 def test_heading():
     tank, _ = make({"H": ["HDG 215 1 2"]})
     h = tank.heading()

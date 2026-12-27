@@ -44,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FW_VERSION "0.6.0"
+#define FW_VERSION "0.7.0"
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -102,6 +102,19 @@ static const uint16_t BAT_K_NOMINAL    = 12500;
 // FRAM (MB85RC256V): 7-bit address 0x50 + A2..A0 straps. The settings record lives at FRAM_REC_ADDR.
 static const uint8_t  FRAM_I2C_ADDR = 0x50;
 static const uint16_t FRAM_REC_ADDR = 0x0000;
+
+// State of charge: ampere-hours counted with the INA226. LiFePO4 voltage is flat for most of the
+// discharge, so voltage only marks the two ends. Thresholds are for 4 cells.
+static const uint16_t CHG_CAP_ADDR     = 0x0080;  // capacity record in FRAM
+static const uint16_t CHG_CNT_ADDR     = 0x00A0;  // counter records, two alternating slots
+static const uint16_t CHG_SLOT_SIZE    = 0x0020;
+static const uint32_t CHG_SAVE_MS      = 10000;   // how often the counter is stored
+static const uint16_t CHG_FULL_MV      = 14200;   // reached only on the charger -> 100 %
+static const uint16_t CHG_REST_FULL_MV = 13500;   // at power-up: rested right after a full charge -> 100 %
+static const uint32_t CHG_REST_MS      = 5000;    // when after the first reading that is checked
+static const uint16_t CHG_LOW_MV       = 12000;   // at a light load -> at most 10 % left
+static const int32_t  CHG_LIGHT_MA     = 2000;
+static const uint32_t CHG_HOLD_MS      = 10000;   // the full and low voltages must last this long
 
 // Compass. Without a calibration the heading assumes the X arrow on the module points forward.
 static const uint16_t MAG_REC_ADDR    = 0x0040;   // calibration record in FRAM, after the settings
@@ -511,6 +524,144 @@ static bool saveSettings() {
 }
 
 // ---------------------------------------------------------------------------
+// State of charge: used capacity counted from the INA226 current
+// ---------------------------------------------------------------------------
+// The counter is stored alternately in two slots, the newer valid one is read at boot: power may go
+// at any moment, a torn write then costs only the last CHG_SAVE_MS. Charge that does not pass
+// through the INA226, or while the board is off, is not seen: see the voltage thresholds and B FULL.
+
+static const uint32_t CHG_CAP_MAGIC = 0x50414357;  // bytes "WCAP" in FRAM
+static const uint32_t CHG_CNT_MAGIC = 0x4E434357;  // bytes "WCCN"
+
+struct __attribute__((packed)) ChargeCap {
+  uint32_t magic;
+  uint32_t capMah;       // 0 = not set
+  uint16_t crc;
+};
+
+struct __attribute__((packed)) ChargeCount {
+  uint32_t magic;
+  uint16_t seq;
+  int32_t  usedUah;      // taken out since full
+  uint16_t crc;
+};
+
+static const int64_t MAMS_PER_UAH = 3600;          // mA * ms in 1 uAh
+static const long    CHG_CAP_MIN = 100, CHG_CAP_MAX = 200000;   // mAh, B CAP limits
+
+static uint32_t chgCapMah;             // 0 = not set
+static bool     chgKnown;              // counter started from a known state
+static int64_t  chgUsedMams;           // mA * ms since full
+static int32_t  chgSavedUah;
+static uint16_t chgSeq;
+static uint32_t chgSaveMs;
+static uint32_t chgDataMs;             // inaDataMs of the last sample counted
+static uint32_t chgFirstMs;            // first sample after power-up
+static bool     chgStarted, chgRestDone;
+static uint32_t chgHighMs, chgLowMs;   // last time the voltage was not high / not low
+
+template <typename T> static bool recordLoad(uint16_t addr, uint32_t magic, T &rec) {
+  return framPresent && framRead(addr, reinterpret_cast<uint8_t *>(&rec), sizeof(rec)) &&
+         rec.magic == magic && rec.crc == crc16(reinterpret_cast<const uint8_t *>(&rec), offsetof(T, crc));
+}
+
+template <typename T> static bool recordSave(uint16_t addr, T &rec) {
+  static_assert(sizeof(T) + 2 <= 32, "record too large for one I2C write");
+  if (!framPresent) framPresent = i2cProbe(FRAM_I2C_ADDR);
+  if (!framPresent) return false;
+  rec.crc = crc16(reinterpret_cast<const uint8_t *>(&rec), offsetof(T, crc));
+  T check;
+  return framWrite(addr, reinterpret_cast<const uint8_t *>(&rec), sizeof(rec)) &&
+         framRead(addr, reinterpret_cast<uint8_t *>(&check), sizeof(check)) &&
+         memcmp(&check, &rec, sizeof(check)) == 0;
+}
+
+static void chargeLoad() {
+  ChargeCap cap;
+  if (recordLoad(CHG_CAP_ADDR, CHG_CAP_MAGIC, cap) && cap.capMah <= (uint32_t)CHG_CAP_MAX) chgCapMah = cap.capMah;
+  for (uint8_t slot = 0; slot < 2; slot++) {
+    ChargeCount c;
+    if (!recordLoad(CHG_CNT_ADDR + slot * CHG_SLOT_SIZE, CHG_CNT_MAGIC, c)) continue;
+    if (chgKnown && (int16_t)(c.seq - chgSeq) <= 0) continue;
+    chgKnown = true;
+    chgSeq = c.seq;
+    chgSavedUah = c.usedUah;
+    chgUsedMams = (int64_t)c.usedUah * MAMS_PER_UAH;
+  }
+}
+
+static bool chargeSaveCount() {
+  ChargeCount c;
+  c.magic = CHG_CNT_MAGIC;
+  c.seq = ++chgSeq;
+  c.usedUah = (int32_t)(chgUsedMams / MAMS_PER_UAH);
+  chgSavedUah = c.usedUah;
+  chgSaveMs = millis();
+  return recordSave(CHG_CNT_ADDR + (chgSeq & 1) * CHG_SLOT_SIZE, c);
+}
+
+static bool chargeSetFull() {
+  bool changed = !chgKnown || chgUsedMams != 0;
+  chgKnown = true;
+  chgUsedMams = 0;
+  return !changed || chargeSaveCount();
+}
+
+static bool chargeSetCapacity(uint32_t mah) {
+  chgCapMah = mah;
+  ChargeCap cap;
+  cap.magic = CHG_CAP_MAGIC;
+  cap.capMah = mah;
+  return recordSave(CHG_CAP_ADDR, cap);
+}
+
+static int32_t chargeUsedMah() { return (int32_t)(chgUsedMams / (MAMS_PER_UAH * 1000)); }
+
+// 0..100, or -1 while the capacity or the starting point is unknown
+static int chargePercent() {
+  if (!chgCapMah || !chgKnown) return -1;
+  int64_t cap = (int64_t)chgCapMah * 1000 * MAMS_PER_UAH;
+  int64_t left = cap - chgUsedMams;
+  if (left <= 0) return 0;
+  return (int)((left * 100 + cap / 2) / cap);
+}
+
+// Call from loop() right after pollBattery()
+static void pollCharge() {
+  if (!batValid) { chgStarted = false; return; }
+  uint32_t now = millis();
+  if (!chgStarted) {
+    chgStarted = true;
+    chgDataMs = inaDataMs;
+    chgHighMs = chgLowMs = now;
+    if (!chgFirstMs) chgFirstMs = now;
+    return;
+  }
+  if (inaDataMs == chgDataMs) return;                      // no new sample
+  int32_t mv = batteryMv(), ma = batteryMa();
+  chgUsedMams += (int64_t)curLastBlockMa * (int32_t)(inaDataMs - chgDataMs);
+  chgDataMs = inaDataMs;
+  int64_t cap = (int64_t)chgCapMah * 1000 * MAMS_PER_UAH;
+  if (chgUsedMams < 0) chgUsedMams = 0;
+  if (cap && chgUsedMams > cap) chgUsedMams = cap;
+
+  if (!chgRestDone && now - chgFirstMs >= CHG_REST_MS) {   // once per power-up
+    chgRestDone = true;
+    if (mv >= CHG_REST_FULL_MV && ma >= 0) chargeSetFull();   // ma < 0: charging, not rested
+  }
+  if (mv < CHG_FULL_MV) chgHighMs = now;
+  else if (now - chgHighMs >= CHG_HOLD_MS) chargeSetFull();
+  if (mv >= CHG_LOW_MV || ma > CHG_LIGHT_MA || ma < 0) chgLowMs = now;
+  else if (cap && now - chgLowMs >= CHG_HOLD_MS && (!chgKnown || chgUsedMams < cap / 10 * 9)) {
+    chgKnown = true;
+    chgUsedMams = cap / 10 * 9;
+  }
+
+  int32_t diff = (int32_t)(chgUsedMams / MAMS_PER_UAH) - chgSavedUah;
+  if (chgKnown && now - chgSaveMs >= CHG_SAVE_MS && (diff >= 1000 || diff <= -1000)) chargeSaveCount();
+}
+
+// ---------------------------------------------------------------------------
 // Compass on I2C1, polled from loop()
 // ---------------------------------------------------------------------------
 // Modules marked HMC5883L are often fitted with a QMC5883L or QMC5883P: other address, registers
@@ -821,6 +972,29 @@ static void handleBattery(char *p) {
     return;
   }
 
+  long mah;
+  if (parseWord(p, "CAP")) {             // B CAP <mAh> : battery capacity, 0 = not set
+    if (!parseLong(p, mah) || !atEnd(p)) { reply("ERR ARGS"); return; }
+    if (mah != 0 && (mah < CHG_CAP_MIN || mah > CHG_CAP_MAX)) { reply("ERR RANGE"); return; }
+    reply(chargeSetCapacity((uint32_t)mah) ? "OK" : "ERR FRAM");
+    return;
+  }
+
+  if (parseWord(p, "FULL")) {            // B FULL : the battery is fully charged now
+    if (!atEnd(p)) { reply("ERR ARGS"); return; }
+    reply(chargeSetFull() ? "OK" : "ERR FRAM");
+    return;
+  }
+
+  if (parseWord(p, "SOC")) {             // B SOC -> SOC <percent or -1> <used_mAh> <capacity_mAh>
+    if (!atEnd(p)) { reply("ERR ARGS"); return; }
+    Serial.print("SOC ");
+    Serial.print(chargePercent()); Serial.print(' ');
+    Serial.print((long)chargeUsedMah()); Serial.print(' ');
+    Serial.println((long)chgCapMah);
+    return;
+  }
+
   if (parseWord(p, "SCL")) {             // B SCL : current and nominal K, for diagnostics
     if (!atEnd(p)) { reply("ERR ARGS"); return; }
     Serial.print("BSCL ");
@@ -900,6 +1074,28 @@ static void sendStatus() {
   Serial.print((int)(cl / 256)); Serial.print(' ');
   Serial.print((int)(cr / 256)); Serial.print(' ');
   Serial.println(fs ? 1 : 0);
+}
+
+// G -> ALL <tgtL> <tgtR> <curL> <curR> <failsafe> <mV> <mA> <over> <soc> <deg> <cal>
+// A value that is not available is sent as "-"
+static void sendAll() {
+  int16_t tl, tr; int32_t cl, cr; bool fs;
+  {
+    IrqLock lock;
+    tl = motL.target; tr = motR.target;
+    cl = motL.cur_q8 / 256; cr = motR.cur_q8 / 256;
+    fs = failsafe;
+  }
+  char s[96];
+  int n = snprintf(s, sizeof(s), "ALL %d %d %d %d %d", tl, tr, (int)cl, (int)cr, fs ? 1 : 0);
+  if (batValid) n += snprintf(s + n, sizeof(s) - n, " %u %ld %d", (unsigned)batteryMv(), (long)batteryMa(), curOver ? 1 : 0);
+  else          n += snprintf(s + n, sizeof(s) - n, " - - -");
+  int soc = batValid ? chargePercent() : -1;
+  if (soc >= 0) n += snprintf(s + n, sizeof(s) - n, " %d", soc);
+  else          n += snprintf(s + n, sizeof(s) - n, " -");
+  if (magValid) snprintf(s + n, sizeof(s) - n, " %d %d", magHeading(), magCalValid() ? 1 : 0);
+  else          snprintf(s + n, sizeof(s) - n, " - -");
+  Serial.println(s);
 }
 
 static void sendConfig() {
@@ -1030,6 +1226,12 @@ static void handleLine(char *line) {
       sendStatus();
       return;
 
+    case 'G':  // everything that changes while running, in one line
+      if (!atEnd(p)) { reply("ERR ARGS"); return; }
+      touchHost();
+      sendAll();
+      return;
+
     case 'C':  // config
       if (!atEnd(p)) { reply("ERR ARGS"); return; }
       touchHost();
@@ -1042,7 +1244,7 @@ static void handleLine(char *line) {
       reply("PONG");
       return;
 
-    case 'B':  // battery: B | B CAL <mV> | B RST | B SCL
+    case 'B':  // battery: B | B CAL <mV> | B RST | B SCL | B CAP <mAh> | B FULL | B SOC
       touchHost();
       handleBattery(p);
       return;
@@ -1135,21 +1337,28 @@ static void drawRight(int y, const char *str) {
   oled.drawStr(128 - oled.getStrWidth(str), y, str);
 }
 
-// One track, 27 px high: label and current speed, below them a full-width bar filled from the
-// center for the current speed, with a marker above it for the target
-static void drawTrack(int y, const char *label, int cur, int tgt) {
-  const int w = 127, h = 10, cx = w / 2, half = w / 2 - 1, by = y + 14;
+static void drawCentered(int cx, int y, const char *str) {
+  oled.drawStr(cx - oled.getStrWidth(str) / 2, y, str);
+}
+
+// Vertical track bar: up = forward. side: +1 = marker on the right of the bar, -1 = on the left
+static void drawTrack(int x, int side, const char *label, int cur, int tgt) {
+  const int w = 13, top = 23, h = 81, cy = top + h / 2, half = h / 2 - 2;
   char s[12];
-  oled.drawStr(0, y + 9, label);
-  snprintf(s, sizeof(s), "%+d", cur);
-  drawRight(y + 9, s);
-  oled.drawFrame(0, by, w, h);
+  oled.setFont(u8g2_font_6x10_tf);
+  drawCentered(x + w / 2 + 1, 21, label);
+  oled.drawFrame(x, top, w, h);
   int len = cur * half / SPEED_MAX;
-  if (len > 0)      oled.drawBox(cx, by + 2, len, h - 4);
-  else if (len < 0) oled.drawBox(cx + len, by + 2, -len, h - 4);
-  oled.drawVLine(cx, by - 1, h + 2);                         // zero mark
-  int tx = cx + tgt * half / SPEED_MAX;
-  oled.drawBox(tx - 1, by - 3, 3, 3);                        // target marker above the bar
+  if (len > 0)      oled.drawBox(x + 2, cy - len, w - 4, len);
+  else if (len < 0) oled.drawBox(x + 2, cy + 1, w - 4, -len);
+  oled.drawHLine(x - (side < 0 ? 2 : 0), cy, w + 2);
+  int ty = cy - tgt * half / SPEED_MAX;
+  int mx = side > 0 ? x + w + 1 : x - 2;
+  // target marker, points at the bar
+  oled.drawTriangle(mx, ty, mx + side * 5, ty - 4, mx + side * 5, ty + 4);
+  oled.setFont(u8g2_font_5x7_tf);
+  snprintf(s, sizeof(s), "%+d", cur);
+  oled.drawStr(side > 0 ? 0 : 128 - oled.getStrWidth(s), 114, s);
 }
 
 // North-up dial: the arrow shows where the front of the tank points
@@ -1205,39 +1414,42 @@ static void drawStatus() {
   drawRight(8, fs ? "FAILSAFE" : (sinceCmd < LINK_TIMEOUT_MS ? "LINK" : "NO HOST"));
   oled.drawHLine(0, 11, 128);
 
-  // Left: battery voltage, current, power
+  drawTrack(0, 1, "L", (int)cl, tl);
+  drawTrack(115, -1, "R", (int)cr, tr);
+  drawCompass(64, 56, 34);
+  oled.setFont(u8g2_font_6x10_tf);
+
+  // State of charge: battery icon and percent
+  int soc = batValid ? chargePercent() : -1;
+  oled.drawFrame(33, 103, 33, 12);
+  oled.drawBox(66, 106, 2, 6);
+  int fill = soc > 0 ? 29 * soc / 100 : 0;
+  if (fill) oled.drawBox(35, 105, fill, 8);
+  if (soc >= 0) snprintf(s, sizeof(s), "%d%%", soc);
+  else          snprintf(s, sizeof(s), "--%%");
+  oled.drawStr(71, 113, s);
+
+  // Bottom row: voltage on the left, power on the right, current centered in the gap between them
   if (batValid) {
     unsigned cv = (batteryMv() + 5) / 10;                      // centivolts, rounded
-    snprintf(s, sizeof(s), "%u.%02u", cv / 100, cv % 100);
-  } else {
-    snprintf(s, sizeof(s), "--.--");
-  }
-  oled.setFont(u8g2_font_logisoso20_tn);
-  oled.drawStr(0, 35, s);
-  int x = oled.getStrWidth(s) + 2;
-  oled.setFont(u8g2_font_logisoso16_tr);
-  oled.drawStr(x, 35, "V");
-  if (batValid) {
     int32_t ma = batteryMa();
     unsigned long mag = ma < 0 ? -ma : ma;
     unsigned long ca = (mag + 5) / 10;                         // centiamps, rounded
     unsigned long w = (mag * batteryMv() / 1000 + 500) / 1000;
+    snprintf(s, sizeof(s), "%u.%02uV", cv / 100, cv % 100);
+    oled.drawStr(0, 127, s);
+    int left = oled.getStrWidth(s);
+    snprintf(s, sizeof(s), "%luW", w);
+    drawRight(127, s);
+    int right = 128 - oled.getStrWidth(s);
     snprintf(s, sizeof(s), "%s%lu.%02luA%s", ma < 0 ? "-" : "", ca / 100, ca % 100,
              curOver ? "!" : "");                              // ! = above the measuring range
-    oled.drawStr(0, 56, s);
-    snprintf(s, sizeof(s), "%luW", w);
-    oled.setFont(u8g2_font_6x10_tf);
-    oled.drawStr(0, 68, s);
+    drawCentered((left + right) / 2, 127, s);
   } else {
-    oled.drawStr(0, 56, "--.--A");
+    oled.drawStr(0, 127, "--.--V");
+    drawCentered(64, 127, "--.--A");
+    drawRight(127, "--W");
   }
-
-  drawCompass(103, 41, 19);
-  oled.drawHLine(0, 71, 128);
-
-  oled.setFont(u8g2_font_6x10_tf);
-  drawTrack(74, "L", (int)cl, tl);
-  drawTrack(101, "R", (int)cr, tr);
 }
 
 // Draw a frame every OLED_FRAME_MS, then send it one 8-pixel row per call (~3 ms each)
@@ -1303,6 +1515,7 @@ void setup() {
   batK = stored.batK;
   applyMotionSettings();
   inaBegin();
+  chargeLoad();
   magLoadCal();
   magBegin();
   setupControlTick();
@@ -1323,6 +1536,7 @@ void setup() {
 void loop() {
   pollSerial();
   pollBattery();
+  pollCharge();
   pollCompass();
   pollOled();
   pollLed();
