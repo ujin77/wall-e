@@ -100,6 +100,15 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec("B RST", "Скинути калібровку", "OK"),
     CommandSpec("B SCL", "Коефіцієнт калібровки", "BSCL <scale> <nominal>"),
     CommandSpec("I", "Струм батареї", "CUR <mA> <block_mA> <over>"),
+    CommandSpec("H", "Компас: курс", "HDG <deg> <cal> <chip>"),
+    CommandSpec("H CAL", "Калібровка компаса: 30 с крутитися праворуч", "OK"),
+    CommandSpec(
+        "H SET {}",
+        "Задати поточний курс (магнітний)",
+        "OK",
+        (Arg("deg", 0, 359, 0, "°"),),
+    ),
+    CommandSpec("H RST", "Скинути калібровку компаса", "OK"),
     CommandSpec("W", "Зберегти A/D/T у FRAM", "OK"),
     CommandSpec("W RST", "A/D/T типові + зберегти", "OK"),
     CommandSpec("F", "Стан FRAM", "FRAM <present> <valid>"),
@@ -213,7 +222,8 @@ def self_test(send: Send) -> Iterator[CheckResult]:
     """Exercise every command without moving the tank or changing its settings.
 
     Setters (A, D, T) are sent with the values read back from C, so the
-    configuration is unchanged. B CAL / B RST / W are skipped: they write FRAM.
+    configuration is unchanged. B CAL / B RST / H CAL / H SET / H RST / W are
+    skipped: they write FRAM.
     """
     yield _run(send, "P", "PONG", lambda r: r == "PONG")
     yield _run(send, "V", "VER tank_fw x.y.z", lambda r: r.startswith("VER tank_fw "))
@@ -240,6 +250,12 @@ def self_test(send: Send) -> Iterator[CheckResult]:
         "I",
         "CUR ×3 або ERR NODATA",
         lambda r: parse_fields(r, "CUR", 3) is not None or r == "ERR NODATA",
+    )
+    yield _run(
+        send,
+        "H",
+        "HDG ×3 або ERR NODATA",
+        lambda r: parse_fields(r, "HDG", 3) is not None or r == "ERR NODATA",
     )
     yield _run(send, "F", "FRAM ×2", lambda r: parse_fields(r, "FRAM", 2) is not None)
     yield _run(send, "M 0 0", "OK", lambda r: r == "OK")

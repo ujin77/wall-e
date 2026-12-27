@@ -13,7 +13,7 @@ from robot_pi.tank import Tank, TankError
 
 def test_catalog_covers_protocol():
     letters = {c.template.split()[0] for c in COMMANDS}
-    assert letters == set("MSXADTQCBIWFPV")
+    assert letters == set("MSXADTQCBIWFPVH")
     assert {c.template for c in COMMANDS if c.template.startswith("B")} == {
         "B",
         "B CAL {}",
