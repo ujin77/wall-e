@@ -14,7 +14,8 @@ Raspberry Pi — «мозок», зв'язок з Pi по UART (USART1 Blue Pill
 | `docs/network.md` | керування з Mac через Wi-Fi: міст на Pi, mDNS, безпека |
 | `docs/camera.md` | камера Raspberry Pi: підключення, живе відео в GUI, налаштування |
 | `ansible/` | підготовка Pi: пакети, UART, udev `/dev/ttyTank`, venv з `robot_pi`, сервіси мосту `wall-e-bridge` і камери `wall-e-camera` |
-| `.github/workflows/ci.yml` | збірка прошивки, ruff + pytest, тест GUI на macOS, syntax-check Ansible |
+| `.github/workflows/ci.yml` | збірка прошивки, ruff + pytest, тест GUI на Linux, syntax-check Ansible |
+| `.github/workflows/gui-macos.yml` | тест GUI на macOS, лише ручний запуск (Actions → GUI on macOS → Run workflow) |
 
 ## Швидкий старт
 
