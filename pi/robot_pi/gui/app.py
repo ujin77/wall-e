@@ -6,7 +6,16 @@ import sys
 import time
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QKeyEvent, QPainter, QPen
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QFontDatabase,
+    QKeyEvent,
+    QPainter,
+    QPen,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -16,6 +25,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -98,6 +108,7 @@ class Bridge(QObject):
     status = Signal(list)
     battery = Signal(object)
     current = Signal(object)
+    heading = Signal(object)
     result = Signal(object, str, object, object)
     check = Signal(object)
     checks_done = Signal()
@@ -108,6 +119,7 @@ class Bridge(QObject):
         link.on_status = self.status.emit
         link.on_battery = self.battery.emit
         link.on_current = self.current.emit
+        link.on_heading = self.heading.emit
         link.on_result = self.result.emit
 
 
@@ -208,6 +220,67 @@ class CenterBar(QWidget):
         p.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(self.value))
 
 
+class CompassDial(QWidget):
+    """North-up dial like the one on the OLED: the arrow shows where the front points."""
+
+    POINTS = ("Пн", "ПнСх", "Сх", "ПдСх", "Пд", "ПдЗх", "Зх", "ПнЗх")
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFixedSize(130, 148)
+        self.setToolTip("Компас (H): стрілка показує, куди дивиться перед танка. Лише для довідки.")
+        self.heading: int | None = None
+
+    def set_heading(self, deg: int | None) -> None:
+        if deg != self.heading:
+            self.heading = deg
+            self.update()
+
+    def text(self) -> str:
+        if self.heading is None:
+            return "немає даних"
+        return f"{self.heading}° {self.POINTS[(self.heading * 2 + 45) // 90 % 8]}"
+
+    def paintEvent(self, ev):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pal = self.palette()
+        c, r = QPointF(self.width() / 2, 64), 62.0
+        p.setPen(QPen(pal.mid().color(), 2))
+        p.setBrush(pal.base())
+        p.drawEllipse(c, r, r)
+        small = QFont(self.font())
+        small.setPixelSize(11)
+        p.setFont(small)
+        for i in range(0, 360, 30):
+            p.save()
+            p.translate(c)
+            p.rotate(i)
+            p.setPen(QPen(pal.mid().color(), 2 if i % 90 == 0 else 1))
+            p.drawLine(QPointF(0, -r), QPointF(0, -r + (6 if i % 90 == 0 else 4)))
+            p.restore()
+        d = r - 14
+        for name, dx, dy in (("Пн", 0, -d), ("Сх", d, 0), ("Пд", 0, d), ("Зх", -d, 0)):
+            p.setPen(QColor(RED) if name == "Пн" else pal.text().color())
+            box = QRectF(c.x() + dx - 12, c.y() + dy - 8, 24, 16)
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter, name)
+        if self.heading is not None:
+            p.save()
+            p.translate(c)
+            p.rotate(self.heading)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(pal.highlight())
+            p.drawPolygon(
+                QPolygonF([QPointF(0, -38), QPointF(15, 22), QPointF(0, 12), QPointF(-15, 22)])
+            )
+            p.restore()
+        bold = QFont(self.font())
+        bold.setBold(self.heading is not None)
+        p.setFont(bold)
+        p.setPen(pal.text().color() if self.heading is not None else QColor(GREY))
+        p.drawText(QRectF(0, 128, self.width(), 20), Qt.AlignmentFlag.AlignCenter, self.text())
+
+
 class HistoryLineEdit(QLineEdit):
     """Line edit with Up/Down command history."""
 
@@ -246,6 +319,8 @@ class MainWindow(QMainWindow):
         self.discovery = discovery  # bridges found over mDNS (None: no browsing)
         self.settings = settings  # remembers the last network address (None: don't)
         self._connecting_port = ""
+        self._heading: int | None = None  # as the tank reports it
+        self.compass_offset = self._saved_compass_offset()
         self.setWindowTitle("wall_e — керування танком")
         self.resize(1200, 760)
 
@@ -367,7 +442,7 @@ class MainWindow(QMainWindow):
         self.drive_label.setFont(mono_font())
         lay.addWidget(self.drive_label)
 
-        tele = QGroupBox("Телеметрія (Q, B)")
+        tele = QGroupBox("Телеметрія (Q, B, H)")
         g = QGridLayout(tele)
         g.addWidget(QLabel(""), 0, 0)
         g.addWidget(QLabel("ціль"), 0, 1)
@@ -379,21 +454,38 @@ class MainWindow(QMainWindow):
                 bar = CenterBar()
                 self.bars[(row - 1, kind)] = bar
                 g.addWidget(bar, row, col)
-        g.addWidget(QLabel("Failsafe:"), 3, 0)
+        g.setColumnStretch(1, 1)
+        g.setColumnStretch(2, 1)
+        info = QGridLayout()
+        info.addWidget(QLabel("Failsafe:"), 0, 0)
         self.failsafe_label = QLabel("—")
-        g.addWidget(self.failsafe_label, 3, 1)
-        g.addWidget(QLabel("Батарея:"), 4, 0)
+        info.addWidget(self.failsafe_label, 0, 1)
+        info.addWidget(QLabel("Батарея:"), 1, 0)
         self.battery_label = QLabel("—")
-        g.addWidget(self.battery_label, 4, 1)
+        info.addWidget(self.battery_label, 1, 1)
         self.current_label = QLabel("")
-        g.addWidget(self.current_label, 4, 2)
+        info.addWidget(self.current_label, 2, 1)
+        info.setColumnStretch(1, 1)
         self.poll_check = QCheckBox("Опитувати статус")
         self.poll_check.setChecked(True)
         self.poll_check.setToolTip(
-            "Q кожні 250 мс, B та I кожні 2 с.\n"
+            "Q кожні 250 мс, H кожні 500 мс, B та I кожні 2 с.\n"
             "Будь-яка команда скидає таймер failsafe — вимкни, щоб перевірити T."
         )
-        g.addWidget(self.poll_check, 5, 0, 1, 3)
+        info.addWidget(self.poll_check, 3, 0, 1, 2)
+        self.offset_btn = QPushButton()
+        self.offset_btn.setToolTip(
+            "Скільки градусів додати до курсу лише в цій програмі, напр. 180.\n"
+            "Курс на екрані танка не змінюється."
+        )
+        info.addWidget(self.offset_btn, 4, 0, 1, 2)
+        info.setRowStretch(5, 1)
+        self.compass = CompassDial()
+        self._show_heading()
+        low = QHBoxLayout()
+        low.addLayout(info, 1)
+        low.addWidget(self.compass)
+        g.addLayout(low, 3, 0, 1, 3)
         lay.addWidget(tele)
         return w
 
@@ -508,6 +600,7 @@ class MainWindow(QMainWindow):
         b.status.connect(self.on_status)
         b.battery.connect(self.on_battery)
         b.current.connect(self.on_current)
+        b.heading.connect(self.on_heading)
         b.result.connect(self.on_result)
         b.check.connect(self.on_check)
         b.checks_done.connect(self.on_checks_done)
@@ -522,6 +615,7 @@ class MainWindow(QMainWindow):
         self.right_slider.valueChanged.connect(self._tracks_changed)
         self.tracks_zero_btn.clicked.connect(self._tracks_zero)
         self.drive_tabs.currentChanged.connect(lambda _i: self.stop(False))
+        self.offset_btn.clicked.connect(self.ask_compass_offset)
         self.poll_check.toggled.connect(self._poll_toggled)
         self.clear_log_btn.clicked.connect(self.log_view.clear)
         self.raw_edit.returnPressed.connect(self.send_raw)
@@ -649,6 +743,7 @@ class MainWindow(QMainWindow):
             self.failsafe_label.setText("—")
             self.battery_label.setText("—")
             self.current_label.setText("")
+            self.on_heading(None)
             for bar in self.bars.values():
                 bar.set_value(0)
 
@@ -669,12 +764,14 @@ class MainWindow(QMainWindow):
             x, y = self._joy
             if not self.pad.dragging:
                 self.pad.show_position(x, y)
+            x = -x  # see _joy_moved
         self._apply_drive(*arcade_mix(x, y, self.speed_slider.value()))
 
     def _joy_moved(self, x: float, y: float) -> None:
+        """Mouse joystick: left and right are swapped on purpose; the keys are not."""
         self._joy = (x, y)
         if not self._keys:
-            self._apply_drive(*arcade_mix(x, y, self.speed_slider.value()))
+            self._apply_drive(*arcade_mix(-x, y, self.speed_slider.value()))
 
     def _tracks_changed(self, _v: int = 0) -> None:
         if self.drive_tabs.currentIndex() != 1:
@@ -709,6 +806,8 @@ class MainWindow(QMainWindow):
 
     def _poll_toggled(self, on: bool) -> None:
         self.link.polling = on
+        if not on:
+            self.on_heading(None)
 
     def _app_state(self, state) -> None:
         # Losing focus would swallow key-release events: stop keyboard driving.
@@ -772,6 +871,39 @@ class MainWindow(QMainWindow):
         self.raw_edit.clear()
         # No local length check: lets you see the firmware's ERR LEN
         self.link.send(text, tag=("raw",), check_len=False)
+
+    def on_heading(self, deg: int | None) -> None:
+        # A reply still in the queue when polling is switched off must not look live
+        self._heading = deg if self.poll_check.isChecked() else None
+        self._show_heading()
+
+    def _show_heading(self) -> None:
+        self.offset_btn.setText(f"Зміщення компаса: {self.compass_offset}°")
+        h = self._heading
+        self.compass.set_heading(None if h is None else (h + self.compass_offset) % 360)
+
+    def _saved_compass_offset(self) -> int:
+        if self.settings is None:
+            return 0
+        try:
+            return max(-180, min(180, int(self.settings.value("compass_offset", 0))))
+        except (TypeError, ValueError):  # edited by hand
+            return 0
+
+    def set_compass_offset(self, deg: int) -> None:
+        """Correction of the dial in this window only; the tank keeps its own (H OFS)."""
+        self.compass_offset = deg
+        if self.settings is not None:
+            self.settings.setValue("compass_offset", deg)
+        self._show_heading()
+
+    def ask_compass_offset(self) -> None:
+        self.stop(False)  # the dialog would swallow key releases
+        deg, ok = QInputDialog.getInt(
+            self, APP_NAME, "Зміщення компаса, градуси (−180..180):", self.compass_offset, -180, 180
+        )
+        if ok:
+            self.set_compass_offset(deg)
 
     def on_result(self, tag, cmd: str, reply, error) -> None:
         if tag and tag[0] == "catalog":

@@ -50,9 +50,25 @@ def test_window_connects_and_selftest_passes(app):
         assert spin(app, lambda: win.selftest_btn.isEnabled(), timeout=10)
         assert "помилок 0" in win.selftest_summary.text()
 
+        assert spin(app, lambda: win.compass.heading == 45)
+        assert win.compass.text() == "45° ПнСх"
+        win.compass.set_heading(338)
+        assert win.compass.text() == "338° Пн"
+        win.poll_check.setChecked(False)
+        assert win.compass.text() == "немає даних"
+        win.poll_check.setChecked(True)
+
         win._joy_moved(0.0, 1.0)
         assert win.drive_label.text() == "M 400 400"
         assert spin(app, lambda: win.bars[(0, "tgt")].value == 400)
+        win._joy_moved(1.0, 0.0)  # the mouse joystick has left and right swapped
+        assert win.drive_label.text() == "M -400 400"
+        win.speed_slider.setValue(300)  # recalculates the held position
+        assert win.drive_label.text() == "M -300 300"
+        win.speed_slider.setValue(400)
+        win._keys = {"right"}  # the keys are not swapped
+        win._update_from_axes()
+        assert win.drive_label.text() == "M 280 -280"
         win.stop(True)
 
         # Keyboard driving (W), then Space = emergency stop
@@ -70,6 +86,7 @@ def test_window_connects_and_selftest_passes(app):
 
         win.toggle_connection()
         assert spin(app, lambda: not win.connected and not win.link.running)
+        assert win.compass.heading is None
     finally:
         win.close()
 
@@ -168,3 +185,29 @@ def test_video_tab(app, tmp_path):
         server.shutdown()
         camera.close()
         server.server_close()
+
+
+def test_compass_offset(app, tmp_path, monkeypatch):
+    settings = QtCore.QSettings(str(tmp_path / "gui.ini"), QtCore.QSettings.Format.IniFormat)
+    win = MainWindow(settings=settings)
+    try:
+        win.on_heading(270)
+        assert win.compass.heading == 270
+        monkeypatch.setattr(QtWidgets.QInputDialog, "getInt", lambda *a: (180, True))
+        win.offset_btn.click()
+        assert win.compass.heading == 90  # applied at once, not at the next poll
+        assert "180°" in win.offset_btn.text()
+        monkeypatch.setattr(QtWidgets.QInputDialog, "getInt", lambda *a: (5, False))
+        win.offset_btn.click()  # cancelled
+        assert win.compass_offset == 180
+    finally:
+        win.close()
+    settings.sync()
+    settings = QtCore.QSettings(str(tmp_path / "gui.ini"), QtCore.QSettings.Format.IniFormat)
+    win = MainWindow(settings=settings)
+    try:
+        assert win.compass_offset == 180
+        settings.setValue("compass_offset", "abc")
+        assert win._saved_compass_offset() == 0
+    finally:
+        win.close()
