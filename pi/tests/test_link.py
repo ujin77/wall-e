@@ -86,3 +86,18 @@ def test_open_failure_reports_error():
     link.connect("/dev/nope", opener=boom)
     assert wait_for(lambda: not link.running)
     assert rec.states[-1][0] == "error"
+
+
+def test_heading_polled_and_missing_compass():
+    sim = SimulatedTank(read_timeout=0.01)
+    link, rec = make_link()
+    headings = []
+    link.on_heading = headings.append
+    link.connect("uart", opener=lambda: sim)
+    try:
+        assert wait_for(lambda: 45 in headings)
+        sim._compass = lambda args: sim._emit("ERR NODATA")
+        assert wait_for(lambda: headings[-1] is None)
+        assert not any(d == "error" for d, _, _ in rec.log)
+    finally:
+        link.disconnect()

@@ -61,6 +61,7 @@ class TankLink:
         on_status(fields)         ints from ST (5, or more on newer firmware)
         on_battery(mv)            filtered mV, or None (ERR NODATA)
         on_current(cur)           (filtered mA, over range), or None (no data / old firmware)
+        on_heading(deg)           compass 0..359, or None (no data / old firmware)
         on_result(tag, cmd, reply, error)   for commands queued with send()
     """
 
@@ -72,12 +73,14 @@ class TankLink:
         drive_min_interval: float = 0.04,
         poll_interval: float = 0.25,
         battery_every: int = 8,
+        heading_every: int = 2,
     ):
         self.reply_timeout = reply_timeout
         self.drive_keepalive = drive_keepalive
         self.drive_min_interval = drive_min_interval
         self.poll_interval = poll_interval
         self.battery_every = battery_every
+        self.heading_every = heading_every
         self.polling = True
 
         self.on_state: Callable[[str, str], None] = _noop
@@ -85,6 +88,7 @@ class TankLink:
         self.on_status: Callable[[list[int]], None] = _noop
         self.on_battery: Callable[[int | None], None] = _noop
         self.on_current: Callable[[tuple[int, bool] | None], None] = _noop
+        self.on_heading: Callable[[int | None], None] = _noop
         self.on_result: Callable[[Any, str, str | None, str | None], None] = _noop
 
         self._jobs: queue.Queue = queue.Queue()
@@ -245,6 +249,8 @@ class TankLink:
                 polls += 1
                 if polls % self.battery_every == 1:
                     self._poll_battery(tank, lt)
+                if polls % self.heading_every == 0:
+                    self._poll_heading(tank, lt)
 
     def _poll_battery(self, tank: Tank, lt: LoggingTransport) -> None:
         lt.quiet = True
@@ -261,6 +267,16 @@ class TankLink:
             pass
         finally:
             lt.quiet = False
+
+    def _poll_heading(self, tank: Tank, lt: LoggingTransport) -> None:
+        lt.quiet = True
+        try:
+            fields = parse_fields(tank.command("H"), "HDG", 1)
+        except (TankError, TankTimeout):  # no compass, or firmware before 0.6.0
+            fields = None
+        finally:
+            lt.quiet = False
+        self.on_heading(fields[0] if fields else None)
 
     @staticmethod
     def _current_reply(tank: Tank) -> str:
