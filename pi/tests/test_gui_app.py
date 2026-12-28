@@ -53,6 +53,14 @@ def test_window_connects_and_selftest_passes(app):
         win._joy_moved(0.0, 1.0)
         assert win.drive_label.text() == "M 400 400"
         assert spin(app, lambda: win.bars[(0, "tgt")].value == 400)
+        win._joy_moved(1.0, 0.0)  # the mouse joystick has left and right swapped
+        assert win.drive_label.text() == "M -400 400"
+        win.speed_slider.setValue(300)  # recalculates the held position
+        assert win.drive_label.text() == "M -300 300"
+        win.speed_slider.setValue(400)
+        win._keys = {"right"}  # the keys are not swapped
+        win._update_from_axes()
+        assert win.drive_label.text() == "M 280 -280"
         win.stop(True)
 
         # Keyboard driving (W), then Space = emergency stop

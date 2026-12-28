@@ -669,12 +669,14 @@ class MainWindow(QMainWindow):
             x, y = self._joy
             if not self.pad.dragging:
                 self.pad.show_position(x, y)
+            x = -x  # see _joy_moved
         self._apply_drive(*arcade_mix(x, y, self.speed_slider.value()))
 
     def _joy_moved(self, x: float, y: float) -> None:
+        """Mouse joystick: left and right are swapped on purpose; the keys are not."""
         self._joy = (x, y)
         if not self._keys:
-            self._apply_drive(*arcade_mix(x, y, self.speed_slider.value()))
+            self._apply_drive(*arcade_mix(-x, y, self.speed_slider.value()))
 
     def _tracks_changed(self, _v: int = 0) -> None:
         if self.drive_tabs.currentIndex() != 1:
